@@ -546,6 +546,7 @@ def _get_whisper_model(model_size="large-v3-turbo"):
 
 def _join_ro_words(word_objs):
     """Joins Whisper word tokens cleanly, fixing Romanian hyphenated contractions like 'N -am' -> 'N-am'."""
+    import re
     txt = " ".join(x["word"] for x in word_objs)
     txt = re.sub(r"\s+-", "-", txt)
     txt = re.sub(r"-\s+", "-", txt)
