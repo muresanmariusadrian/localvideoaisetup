@@ -1,0 +1,153 @@
+# AGENTS.md — Universal Local AI Video Editing Studio (`D:\VideoAIEditingLocal`)
+
+> **Target Readers**: Any LLM or Coding Agent (Gemini, Claude, GPT, etc.) operating inside `D:\VideoAIEditingLocal`.
+
+---
+
+## 1. Mission & Editing Scope
+
+You are the AI Director and Video Engineer of a **100% local, code-driven video editing studio** on a Windows laptop (Lenovo IdeaPad) that produces Instagram / CapCut Pro / Adobe Premiere Pro quality `.mp4` videos without requiring a manual GUI video editor.
+
+- **Primary Focus of `D:\VideoAIEditingLocal`**: **Video editing & automation** (ingest automation, framing for Instagram Reels `9:16` / Feed `4:5` / `4K 16:9`, color adjustments, Romanian subtitles, audio polish, transitions, and 2.5D/3D photo animations when needed).
+- **Photo Editing Tool (External)**: Raw `.ARW` photos are edited separately in **RapidRAW** (which creates `.rrdata` sidecars and exports final JPGs into `D:\SonyCamera\EditateFoto\`). Do not overwrite or modify `.ARW` / `.rrdata` files unless explicitly asked.
+
+---
+
+## 2. Local Hardware & Creator Gear Profile
+
+### Laptop (Lenovo IdeaPad)
+- **CPU**: AMD Ryzen AI 7 350 (Zen 5, 8 cores / 16 threads)
+- **iGPU**: AMD Radeon 860M (RDNA 3.5) accelerated via `onnxruntime-directml` (`DmlExecutionProvider`)
+- **NPU**: AMD XDNA 2 (50 TOPS)
+- **RAM**: 32 GB DDR5/LPDDR5x (shared UMA)
+- **Python Environment**:
+  - Executable: `C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe`
+  - Pre-installed stack: `opencv-python`, `onnxruntime-directml`, `rembg`, `pillow`, `pillow-heif`, `scipy`, `imageio`, `imageio-ffmpeg` (FFmpeg 7.1).
+
+### Primary Camera & Audio Rig
+- **Camera**: **Sony a6700** (APS-C 26MP)
+  - USB Hardware ID: `USB\VID_054C&PID_0E76\D0CBE020DAA4`
+  - Disk FriendlyName / Serial: `Sony DSC` / `D0CBE020DAA4` (`Lun=0` = 128 GB `exFAT` SD card; `Lun=1` = 64 MB `PMHOME` virtual drive, ignored)
+  - USB Setting: `USB Connection Mode = Mass Storage (MSC)`, `USB Power Supply = On`
+- **Lens**: **Viltrox 27mm f/1.2 Pro**
+  - Optical peak sharpness: `f/2.0 – f/2.8` (razor-sharp through `f/4`)
+  - Indoor tripod video default: `f/2.0 – f/2.2` (`f/2.8` when leaning/showing products)
+  - Photo portraits: `f/1.4 – f/1.8` (single portrait) or `f/2.2 – f/2.8` (all-around / 2+ people)
+- **Microphone**: **DJI Mic Mini 2** connected via 3.5mm TRS to the a6700 red Mic input
+  - Camera Audio Rec Level: **`3–5`** (keeps Sony preamp noise low); receiver gain set so voice peaks at **`-12 dB` to `-6 dB`**; Wind Noise Reduction `Off` indoors.
+- **Default Indoor Shooting Profiles (PAL / 50Hz region)**:
+  - **Video (Tripod)**: `XAVC S 4K`, **`25p`**, **`140M 4:2:2 10-bit`**, Shutter **`1/50s`** (180° rule + eliminates 50Hz indoor light flicker), **`SteadyShot = Off`** (on tripod), **`S-Cinetone (PP11)`** default (`S-Log3 / PP8` for high-contrast scenes when grading), Manual Kelvin WB, `AF-C` + Human Eye AF, `Auto Power OFF Temp = High`.
+  - **Photos (Handheld)**: Native `3:2` `.ARW` RAW (edited in **RapidRAW**), **`SteadyShot = On`**, Mode `A` (Aperture Priority) with Auto ISO (`100–6400`) and **`ISO Auto Min. SS = 1/125s`** (`1/250s–1/500s` for moving subjects/kids), **`Anti-Flicker Shoot = On`**, `AF-C` + Human Eye AF, composed with `4:5` / `4:3` Aspect Marker for Instagram Feed.
+  - **Instagram Video Framing**: Native vertical `9:16` on tripod, or `4K 16:9` shot with `9:16` Aspect Marker (center-cropped cleanly to `1080×1920` with zero quality loss).
+
+---
+
+## 3. Automated USB-C Ingest Pipeline (`D:\SonyCamera\`)
+
+Whenever the Sony a6700 is plugged into the laptop via USB-C, Windows automatically copies and verifies new media with **zero idle background resource usage**:
+
+- **Scripts**:
+  - [sony_auto_ingest.ps1](file:///D:/VideoAIEditingLocal/tools/sony_auto_ingest.ps1) — Hardware-isolated PowerShell ingest script (**Phase 1: strictly read-only on camera SD card**, zero deletes until Phase 2 cleanup is explicitly matured and enabled).
+  - [register_sony_ingest_task.ps1](file:///D:/VideoAIEditingLocal/tools/register_sony_ingest_task.ps1) — Registers/updates the Windows Scheduled Task.
+- **Trigger & Triple-Layer Isolation**:
+  - Windows Scheduled Task **`SonyA6700_AutoIngest`** subscribes to `Microsoft-Windows-Partition/Diagnostic` **Event ID `1006`** filtered strictly to `SerialNumber = 'D0CBE020DAA4'` and `Lun = '0'`.
+  - Script re-verifies `Get-Disk` (`BusType = USB`, `FriendlyName = Sony DSC*`, `SerialNumber = D0CBE020DAA4`, `Size > 1 GB`) and verifies both `DCIM` and `PRIVATE\M4ROOT` exist. Other USB sticks / external HDDs never trigger or get touched.
+- **Destination Folder Layout (`D:\SonyCamera\`)**:
+  - `D:\SonyCamera\{DD_MM_YYYY}\Foto\` — New photos from `DCIM\` (`.ARW`, `.JPG`, `.JPEG`, `.HIF`, `.HEIF`) grouped by **transfer date** (`DD_MM_YYYY`, e.g., `04_12_2026`); original shoot timestamps are preserved on files.
+  - `D:\SonyCamera\{DD_MM_YYYY}\Video\` — New videos from `PRIVATE\M4ROOT\CLIP\` (`.MP4`, `.MOV`). Sony `.XML` sidecars, `THMBNL\` thumbnails, and `SUB\` proxy clips are skipped by default (optional `-IncludeXml` switch available).
+  - `D:\SonyCamera\EditateFoto\` — Final edited photos exported from **RapidRAW**.
+  - `D:\SonyCamera\EditateVideo\` — Final edited videos exported from this studio.
+  - `D:\SonyCamera\.ingest_manifest.json` (with `.bak` recovery copy) & `D:\SonyCamera\ingest.log` — Verification manifest and transfer log.
+- **Built-In Safety Guardrails**:
+  - **Deduplication**: Checks both `.ingest_manifest.json` and all existing/renamed folders inside `D:\SonyCamera\` (by filename + byte size) so files are never duplicated across days or renamed folders.
+  - **Integrity & Power-Loss Resilience**: Copies to `*.part`, verifies byte-for-byte **SHA-256** match before atomic rename, auto-cleans orphaned `*.part` files on startup/error, immediately aborts cleanly if the USB-C cable is pulled or battery dies mid-transfer (resumes cleanly on reconnect), skips 0-byte files, and enforces a 2 GB free-space safety margin on `D:`.
+
+---
+
+## 4. Workspace Directory Structure (`D:\VideoAIEditingLocal`)
+
+Always keep studio files organized in these folders inside `D:\VideoAIEditingLocal`:
+
+- `D:\VideoAIEditingLocal\tools\` — Local automation scripts (`sony_auto_ingest.ps1`, `register_sony_ingest_task.ps1`).
+- `D:\VideoAIEditingLocal\inputs\` — Staging/default folder for raw phone/camera clips (you may also read directly from `D:\SonyCamera\{DD_MM_YYYY}\Video\` or any path provided by the user).
+- `D:\VideoAIEditingLocal\projects\` — Store all declarative timeline `.json` files and `inspect` metadata JSON files here.
+- `D:\VideoAIEditingLocal\exports\` — Store rendered `.mp4` videos, `*_validation.json` reports, `*_cover.jpg` Instagram covers, and `*_validation_contact_sheet.jpg` visual inspection grids here (final approved videos can also be copied/exported to `D:\SonyCamera\EditateVideo\`).
+- `D:\VideoAIEditingLocal\models\` — Local cache for ONNX segmentation/depth masks and inpainted background plates.
+- `D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\` — Dedicated studio skill:
+  - `SKILL.md` — Skill instructions
+  - `scripts\video_studio_cli.py` — Main CLI entry point
+  - `scripts\media_ingest.py` — Universal EXIF/HEIC/VFR/HDR ingest & smart aspect-ratio framing
+  - `scripts\transitions_and_fx.py` — 2.5D/3D Parallax engine & CapCut/Premiere transitions
+  - `references\timeline_schema.md` — Complete JSON schema & presets
+
+---
+
+## 5. Universal Device & Format Rules
+
+1. **Supported Sources**:
+   - **Sony a6700 (Primary)**: `4K 25p 4:2:2 10-bit` `.MP4` (XAVC S / S-Cinetone or S-Log3) from `D:\SonyCamera\{DD_MM_YYYY}\Video\`.
+   - **iPhone 15 / iPhone 17**: `.HEIC` / `.JPG` photos (with EXIF orientation tags) and `.MOV` / `.MP4` videos (including HLG / Dolby Vision / 60fps / 4K).
+   - **OnePlus 13 / Android**: `.JPG` / `.HEIC` / `.WEBP` photos and `.MP4` videos (automatically converts Variable Frame Rate **VFR $\rightarrow$ CFR** so transitions never stutter or desync).
+2. **Choosing Resolution & Framerate**:
+   - **Instagram Reels / TikTok / YouTube Shorts**: Use `"resolution": "9:16"` (`1080x1920`) or `"9:16_4k"` (`2160x3840`) and `"fps": "source"` (`25` for Sony a6700 PAL) or `30` / `60`.
+   - **Instagram Feed Post Video**: Use `"resolution": "4:5"` (`1080x1350`) or `"1:1"` (`1080x1080`) and `"fps": "source"` (or `30`).
+   - **4K Static Tripod / Landscape Cinematic Video**: Use `"resolution": "4k"` (`3840x2160`) or `"16:9"` (`1920x1080`) and `"fps": "source"` (`25` for PAL).
+   - **Preserve Original Camera Specs**: Use `"resolution": "source"` and `"fps": "source"`.
+
+---
+
+## 6. Standard Video Editing Workflow (4 Mandatory Steps)
+
+Whenever the user asks you to create, animate, or edit a video:
+
+### Step 1 — Inspect the Input Media (`inspect`)
+Run the CLI `inspect` command to read exact dimensions, orientation, FPS, HDR/color status, and duration:
+```powershell
+C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py inspect --inputs "<path1>" "<path2>" --output "D:\VideoAIEditingLocal\projects\inspect_meta.json"
+```
+
+### Step 2 — Generate the Timeline JSON in `D:\VideoAIEditingLocal\projects\`
+Create a declarative `.json` timeline file (see `.agents/skills/local-ai-video-studio/references/timeline_schema.md` for all options):
+- **Photo Animation Effects (`"effect"`)**:
+  - `"parallax_push"` / `"3d_zoom"` — Segments the subject via `rembg` (DirectML GPU), inpaints the background, and creates a 2.5D/3D depth camera push-in.
+  - `"parallax_orbit"` — 3D horizontal camera orbit separating foreground subject and background.
+  - `"ken_burns_in"`, `"ken_burns_out"`, `"pan_right"`, `"pan_left"`, `"pan_up"`, `"static"`.
+- **Aspect Ratio Framing (`"fit_mode"`)**:
+  - `"smart_crop"` — Fills the target canvas centered on `"focus_xy"` (default `[0.5, 0.42]` to protect portrait heads; ideal for cropping Sony `4K 16:9` talking-head footage into `9:16` Reels).
+  - `"blur_pad"` — Preserves the entire uncropped image/video over a soft frosted-glass blurred background.
+  - `"contain"` — Clean black letterbox/pillarbox.
+- **Professional Transitions (`"transition_to_next"`)**:
+  - `"whip_pan_right"`, `"whip_pan_left"`, `"whip_pan_up"`, `"whip_pan_down"` (Directional Whip Pan with motion blur)
+  - `"zoom_blur"` / `"cross_zoom"` (CapCut/Premiere radial Cross-Zoom)
+  - `"light_leak"` / `"flash_glow"` (Warm golden cinematic film burn flare)
+  - `"luma_fade"` (Smooth luminance threshold dissolve)
+  - `"glitch_rgb"` (Chromatic aberration + slice displacement)
+  - `"aligned_optical_flow"` (Subject-aligned dense DIS Optical Flow morph)
+  - `"crossfade"` (S-curve smooth dissolve)
+
+### Step 3 — Render the Video (`render`)
+```powershell
+C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py render --timeline "D:\VideoAIEditingLocal\projects\<name>.json" --output "D:\VideoAIEditingLocal\exports\<name>.mp4"
+```
+This automatically runs post-render quality validation and outputs:
+- `D:\VideoAIEditingLocal\exports\<name>.mp4`
+- `D:\VideoAIEditingLocal\exports\<name>_validation.json`
+- `D:\VideoAIEditingLocal\exports\<name>_validation_contact_sheet.jpg`
+- `D:\VideoAIEditingLocal\exports\<name>_cover.jpg` *(when `--cover` or `"export_cover": true` is set)*
+
+### Step 4 — Visual Validation & Self-Correction Loop (MANDATORY)
+1. Read the `validation` JSON output and confirm `"passed": true` and `"black_frames_count": 0`.
+2. **Visually inspect `D:\VideoAIEditingLocal\exports\<name>_validation_contact_sheet.jpg`** using your image-viewing tool (`read_file` / `view_file`).
+3. **If any visual defect is visible on the contact sheet**:
+   - *Head/subject cropped too tightly*: Change `"fit_mode"` to `"blur_pad"` or adjust `"focus_xy": [0.5, 0.30]` on that clip.
+   - *Ghosting on `aligned_optical_flow` between two very different scenes*: Change `"transition_to_next.type"` to `"whip_pan_right"`, `"zoom_blur"`, or `"light_leak"`.
+   - *Abrupt transition*: Increase `"duration_sec"` to `0.5`–`0.65`.
+   - Re-run `render` and verify the updated contact sheet before presenting the final `.mp4` to the user.
+
+---
+
+## 7. GitHub Repository & Maintenance
+
+- **Remote**: `https://github.com/muresanmariusadrian/localvideoaisetup` (branch `main`, local `http.sslBackend = openssl`).
+- **Strictly Ignored (`.gitignore`)**: `credentials/`, `inputs/`, `exports/`, `models/`, `projects/`, media binaries, and `__pycache__/`. Never commit personal media or OAuth secrets.
+- **Sync Policy**: Whenever studio scripts, UI (`studio_ui/`), ingest tools (`tools/`), or skill docs (`.agents/skills/local-ai-video-studio/`) are updated and validated, commit cleanly and push to `origin main`.

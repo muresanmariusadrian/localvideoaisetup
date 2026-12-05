@@ -1,0 +1,40 @@
+# Credentials & secrets (NEVER commit)
+credentials/
+*.pem
+*.key
+client_secrets*.json
+token*.json
+
+# Personal media, exports, models & project timelines
+inputs/
+exports/
+models/
+projects/
+
+# Python caches
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Large / binary media & temp files
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.heic
+*.arw
+*.rrdata
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.wav
+*.mp3
+*.srt
+*.onnx
+*.bin
+*.part
+*.log
+.DS_Store
+Thumbs.db

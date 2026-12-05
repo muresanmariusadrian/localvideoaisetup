@@ -1,0 +1,662 @@
+import os
+import wave
+import json
+import subprocess
+import numpy as np
+
+from media_ingest import get_ffmpeg_exe, inspect_media
+
+SFX_CACHE_DIR = r"D:\VideoAIEditingLocal\models\sfx"
+os.makedirs(SFX_CACHE_DIR, exist_ok=True)
+
+SAMPLE_RATE = 48000
+
+
+def _write_stereo_wav(path, left_f32, right_f32, sr=SAMPLE_RATE):
+    """Writes normalized float32 stereo arrays (-1..1) to a 16-bit PCM WAV file."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    left = np.clip(left_f32, -0.98, 0.98)
+    right = np.clip(right_f32, -0.98, 0.98)
+    stereo = np.empty((left.size * 2,), dtype=np.int16)
+    stereo[0::2] = (left * 32767.0).astype(np.int16)
+    stereo[1::2] = (right * 32767.0).astype(np.int16)
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(stereo.tobytes())
+    return path
+
+
+def _synthesize_sfx(kind, duration_sec=0.45, sr=SAMPLE_RATE):
+    """Synthesizes studio-grade stereo transition sound effects procedurally using SciPy/NumPy."""
+    from scipy import signal
+    n = max(int(round(duration_sec * sr)), int(0.2 * sr))
+    t = np.linspace(0.0, duration_sec, n, endpoint=False, dtype=np.float32)
+    p = t / max(duration_sec, 1e-4)
+    rng = np.random.default_rng(42)
+
+    # Smooth bell envelope peaking around midpoint
+    bell = np.sin(p * np.pi) ** 1.8
+
+    if kind == "whip_whoosh":
+        # Band-passed noise sweep + sub-whoosh with stereo pan (left -> right)
+        noise = rng.standard_normal(n).astype(np.float32)
+        b, a = signal.butter(3, [180.0 / (sr * 0.5), 2400.0 / (sr * 0.5)], btype="band")
+        filtered = signal.lfilter(b, a, noise).astype(np.float32)
+        # Doppler pitch sweep chirp
+        chirp = signal.chirp(t, f0=95.0, f1=380.0, t1=duration_sec * 0.55, method="quadratic").astype(np.float32)
+        mono = (filtered * 0.55 + chirp * 0.35) * bell
+        pan = np.clip(p, 0.15, 0.85)
+        left = mono * np.cos(pan * np.pi * 0.5) * 0.75
+        right = mono * np.sin(pan * np.pi * 0.5) * 0.75
+        return left, right
+
+    if kind == "zoom_swoosh":
+        # Deep cinematic sub-swoosh + air rush
+        noise = rng.standard_normal(n).astype(np.float32)
+        b, a = signal.butter(2, [80.0 / (sr * 0.5), 1400.0 / (sr * 0.5)], btype="band")
+        air = signal.lfilter(b, a, noise).astype(np.float32)
+        sub = np.sin(2.0 * np.pi * (55.0 + 90.0 * np.sin(p * np.pi)) * t).astype(np.float32)
+        mono = (air * 0.45 + sub * 0.55) * (np.sin(p * np.pi) ** 1.5) * 0.75
+        return mono, mono * 0.96
+
+    if kind == "camera_shutter":
+        # Crisp mechanical shutter click at p=0.45 + flash capacitor shimmer
+        env_click1 = np.exp(-((p - 0.38) ** 2) / 0.0008).astype(np.float32)
+        env_click2 = np.exp(-((p - 0.52) ** 2) / 0.0012).astype(np.float32)
+        noise = rng.standard_normal(n).astype(np.float32)
+        b, a = signal.butter(2, [600.0 / (sr * 0.5), 6500.0 / (sr * 0.5)], btype="band")
+        mech = signal.lfilter(b, a, noise).astype(np.float32) * (env_click1 + 0.75 * env_click2)
+        flash_thump = np.sin(2.0 * np.pi * 120.0 * t).astype(np.float32) * env_click1 * 0.45
+        mono = (mech * 0.7 + flash_thump) * 0.8
+        return mono, mono
+
+    if kind == "bass_impact":
+        # 808 sub-bass drop + transient punch
+        attack_env = np.where(p < 0.25, p / 0.25, np.exp(-(p - 0.25) * 4.5)).astype(np.float32)
+        freq = 140.0 * np.exp(-p * 2.2) + 42.0
+        phase = 2.0 * np.pi * np.cumsum(freq) / float(sr)
+        sub = np.sin(phase).astype(np.float32) * attack_env
+        grit = np.tanh(sub * 2.2) * 0.65
+        return grit, grit
+
+    if kind == "film_roll":
+        # Analog film transport flutter + warm tape roll
+        noise = rng.standard_normal(n).astype(np.float32)
+        b, a = signal.butter(2, [250.0 / (sr * 0.5), 3200.0 / (sr * 0.5)], btype="band")
+        flutter = (0.6 + 0.4 * np.sin(2.0 * np.pi * 24.0 * t)).astype(np.float32)
+        mono = signal.lfilter(b, a, noise).astype(np.float32) * flutter * bell * 0.45
+        return mono, mono
+
+    # Default: "shimmer_glow" (warm cinematic chord swell for light_leak / luma_fade / crossfade)
+    freqs = [220.0, 277.18, 329.63, 440.0, 659.25]  # A major warm shimmer
+    chord = np.zeros(n, dtype=np.float32)
+    for idx, f in enumerate(freqs):
+        detune = 1.0 + (idx - 2) * 0.0015
+        chord += np.sin(2.0 * np.pi * (f * detune) * t).astype(np.float32) * (0.22 / (1.0 + 0.25 * idx))
+    noise = rng.standard_normal(n).astype(np.float32)
+    b, a = signal.butter(2, [400.0 / (sr * 0.5), 2200.0 / (sr * 0.5)], btype="band")
+    breeze = signal.lfilter(b, a, noise).astype(np.float32) * 0.12
+    left = (chord + breeze) * bell * 0.65
+    right = (np.roll(chord, 180) + breeze * 0.9) * bell * 0.65
+    return left, right
+
+
+def map_transition_to_sfx_kind(trans_type):
+    """Maps any of the 18 studio transition types to the appropriate procedural SFX profile."""
+    t = str(trans_type).lower()
+    if t.startswith("whip_pan") or t in ("spin_cw", "spin_ccw", "barrel_roll"):
+        return "whip_whoosh"
+    if t in ("zoom_blur", "cross_zoom", "zoom_out", "pull_back_zoom", "subject_mask_wipe", "ai_cutout_reveal", "aligned_optical_flow"):
+        return "zoom_swoosh"
+    if t in ("flash_white", "camera_shutter"):
+        return "camera_shutter"
+    if t in ("shake_impact", "bass_shake", "glitch_rgb"):
+        return "bass_impact"
+    if t in ("film_roll_up", "film_roll_down", "film_roll", "split_slide", "panel_split"):
+        return "film_roll"
+    return "shimmer_glow"
+
+
+def build_transition_sfx_track(transition_log, total_duration_sec, output_wav_path, master_volume=0.38):
+    """Builds a full-timeline stereo WAV track containing frame-accurate transition SFX hits
+    for every transition in `transition_log`."""
+    total_samples = max(int(round(total_duration_sec * SAMPLE_RATE)), SAMPLE_RATE // 2)
+    mix_l = np.zeros(total_samples, dtype=np.float32)
+    mix_r = np.zeros(total_samples, dtype=np.float32)
+
+    for tr in transition_log:
+        t_type = tr.get("type", "crossfade")
+        start_sec = float(tr.get("start_sec", 0.0))
+        dur_sec = max(float(tr.get("duration_sec", 0.45)), 0.25)
+        sfx_kind = map_transition_to_sfx_kind(t_type)
+
+        l_arr, r_arr = _synthesize_sfx(sfx_kind, duration_sec=dur_sec, sr=SAMPLE_RATE)
+        idx0 = max(0, int(round(start_sec * SAMPLE_RATE)))
+        idx1 = min(total_samples, idx0 + l_arr.size)
+        seg_len = idx1 - idx0
+        if seg_len > 0:
+            mix_l[idx0:idx1] += l_arr[:seg_len] * float(master_volume)
+            mix_r[idx0:idx1] += r_arr[:seg_len] * float(master_volume)
+
+    return _write_stereo_wav(output_wav_path, mix_l, mix_r, sr=SAMPLE_RATE)
+
+
+def analyze_audio_beats(audio_path, min_bpm=70.0, max_bpm=170.0):
+    """Decodes an audio or video file via FFmpeg into mono 22.05kHz PCM and detects
+    beat/onset timestamps and estimated BPM using spectral energy flux."""
+    from scipy import signal
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+
+    ffmpeg_exe = get_ffmpeg_exe()
+    sr = 22050
+    cmd = [
+        ffmpeg_exe,
+        "-i", audio_path,
+        "-vn",
+        "-ac", "1",
+        "-ar", str(sr),
+        "-f", "s16le",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 or len(res.stdout) < 4096:
+        raise RuntimeError(f"Could not decode audio stream from {audio_path}")
+
+    samples = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    duration_sec = round(samples.size / float(sr), 3)
+
+    # Emphasize bass + mid kick/snare transients (40Hz - 2500Hz)
+    b, a = signal.butter(2, [40.0 / (sr * 0.5), 2500.0 / (sr * 0.5)], btype="band")
+    filtered = signal.lfilter(b, a, samples)
+
+    hop = 256  # ~11.6 ms per frame
+    n_frames = max(1, filtered.size // hop)
+    framed = filtered[:n_frames * hop].reshape(n_frames, hop)
+    energy = np.mean(framed ** 2, axis=1)
+    flux = np.maximum(0.0, np.diff(energy, prepend=energy[0]))
+    # Smooth onset envelope
+    win = np.hanning(9)
+    win /= np.sum(win)
+    onset_env = np.convolve(flux, win, mode="same")
+    if np.max(onset_env) > 1e-9:
+        onset_env = onset_env / np.max(onset_env)
+
+    # Minimum distance between beats (~0.35s = 171 BPM max)
+    min_dist = int(round(0.35 * sr / hop))
+    peaks, props = signal.find_peaks(onset_env, height=0.18, distance=min_dist, prominence=0.08)
+    beat_times = [round(float(pk * hop) / float(sr), 3) for pk in peaks]
+
+    # Estimate BPM from median inter-beat interval
+    if len(beat_times) >= 3:
+        ibis = np.diff(beat_times)
+        valid_ibis = ibis[(ibis >= 60.0 / max_bpm) & (ibis <= 60.0 / min_bpm)]
+        med_ibi = float(np.median(valid_ibis)) if valid_ibis.size > 0 else float(np.median(ibis))
+        bpm = round(60.0 / max(med_ibi, 0.25), 1)
+    else:
+        bpm = 120.0
+
+    return {
+        "path": os.path.abspath(audio_path),
+        "duration_sec": duration_sec,
+        "estimated_bpm": bpm,
+        "beat_count": len(beat_times),
+        "beats_sec": beat_times,
+    }
+
+
+def snap_clips_to_beats(clips, audio_path, audio_start_sec=0.0, target_clip_dur=2.0, min_dur=1.1, max_dur=4.5):
+    """Adjusts each clip's `duration_sec` so clip transitions align to musical beats in `audio_path`.
+    Returns (updated_clips, beat_info_dict)."""
+    if not clips or not audio_path or not os.path.exists(audio_path):
+        return clips, None
+
+    beat_info = analyze_audio_beats(audio_path)
+    beats = [round(b - float(audio_start_sec), 3) for b in beat_info.get("beats_sec", []) if b >= float(audio_start_sec)]
+    if len(beats) < 2:
+        # Synthesize uniform beat grid from estimated BPM
+        bpm = float(beat_info.get("estimated_bpm", 120.0)) or 120.0
+        step = 60.0 / bpm
+        beats = [round(i * step, 3) for i in range(1, 200)]
+
+    cursor = 0.0
+    updated = []
+    for idx, c in enumerate(clips):
+        clip = dict(c)
+        tr = clip.get("transition_to_next", {})
+        if isinstance(tr, str):
+            tr_dur = 0.45
+        elif isinstance(tr, dict):
+            tr_dur = float(tr.get("duration_sec", 0.45))
+        else:
+            tr_dur = 0.45
+        overlap_out = tr_dur if idx < len(clips) - 1 else 0.0
+
+        desired_dur = float(clip.get("duration_sec") or target_clip_dur)
+        # Clamp video clips to available trimmed source duration
+        try:
+            meta = inspect_media(clip["path"], detect_focus=False)
+            if meta.get("media_type") == "video" and meta.get("duration_sec", 0) > 0:
+                avail = max(float(meta["duration_sec"]) - float(clip.get("start_sec", 0.0)), min_dur)
+                max_allowed = min(max_dur, avail)
+            else:
+                max_allowed = max_dur
+        except Exception:
+            max_allowed = max_dur
+
+        desired_cut = cursor + max(min(desired_dur, max_allowed), min_dur) - overlap_out * 0.5
+        # Find nearest beat within [cursor + min_dur - overlap_out*0.5, cursor + max_allowed - overlap_out*0.5]
+        lo = cursor + min_dur - overlap_out * 0.5
+        hi = cursor + max_allowed - overlap_out * 0.5
+        candidates = [b for b in beats if lo <= b <= hi]
+        if candidates:
+            cut_t = min(candidates, key=lambda b: abs(b - desired_cut))
+        else:
+            cut_t = desired_cut
+
+        new_dur = round(max(min_dur, min(max_allowed, (cut_t - cursor) + overlap_out * 0.5)), 2)
+        clip["duration_sec"] = new_dur
+        cursor += max(new_dur - overlap_out, 0.5)
+        updated.append(clip)
+
+    return updated, beat_info
+
+
+def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=None):
+    """Decodes an audio or video file's audio stream into (left_f32, right_f32) numpy arrays at `sr` Hz.
+    Returns (None, None) if the file has no audio stream."""
+    if not media_path or not os.path.exists(media_path):
+        return None, None
+
+    ffmpeg_exe = get_ffmpeg_exe()
+    cmd = [ffmpeg_exe]
+    if start_sec > 0:
+        cmd += ["-ss", f"{start_sec:.3f}"]
+    cmd += ["-i", media_path]
+    if duration_sec is not None and duration_sec > 0:
+        cmd += ["-t", f"{duration_sec:.3f}"]
+    cmd += [
+        "-vn",
+        "-ac", "2",
+        "-ar", str(sr),
+        "-f", "s16le",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True)
+    if res.returncode != 0 or len(res.stdout) < 4:
+        return None, None
+
+    raw = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+    if raw.size < 2:
+        return None, None
+    n_pairs = raw.size // 2
+    left = raw[0 : n_pairs * 2 : 2].copy()
+    right = raw[1 : n_pairs * 2 : 2].copy()
+    return left, right
+
+
+def build_timeline_master_audio(
+    clip_audio_segments,
+    transition_log,
+    audio_cfg,
+    total_duration_sec,
+    output_wav_path,
+    enable_sfx=True,
+    sfx_volume=0.36,
+):
+    """Builds a frame-accurate master stereo WAV combining:
+    1. Native audio from all video clips in the timeline (with raised-cosine crossfades across transitions),
+    2. Synthesized studio transition SFX hits, and
+    3. Optional external background music (with smooth auto-ducking under video clip dialogue).
+    Returns True if any audio was written, False if completely silent."""
+    total_samples = max(int(round(total_duration_sec * SAMPLE_RATE)), SAMPLE_RATE // 2)
+    voice_l = np.zeros(total_samples, dtype=np.float32)
+    voice_r = np.zeros(total_samples, dtype=np.float32)
+    has_clip_audio = False
+
+    # 1. Mix native video clip audio with smooth transition crossfades
+    for seg in (clip_audio_segments or []):
+        if seg.get("mute", False):
+            continue
+        vol = float(seg.get("volume", 1.0))
+        if vol <= 0.001:
+            continue
+        norm_path = seg.get("norm_path")
+        l_arr, r_arr = decode_stereo_pcm(norm_path, sr=SAMPLE_RATE)
+        if l_arr is None or l_arr.size == 0:
+            continue
+
+        start_sec = float(seg.get("timeline_start_sec", 0.0))
+        dur_sec = float(seg.get("timeline_dur_sec", l_arr.size / float(SAMPLE_RATE)))
+        fade_in_sec = float(seg.get("fade_in_sec", 0.0))
+        fade_out_sec = float(seg.get("fade_out_sec", 0.0))
+
+        target_len = min(l_arr.size, int(round(dur_sec * SAMPLE_RATE)))
+        if target_len <= 0:
+            continue
+        l_seg = l_arr[:target_len] * vol
+        r_seg = r_arr[:target_len] * vol
+
+        # Raised-cosine fade-in (matches incoming transition overlap)
+        fi_n = min(int(round(fade_in_sec * SAMPLE_RATE)), target_len // 2)
+        if fi_n > 16:
+            curve_in = np.sin(np.linspace(0.0, np.pi * 0.5, fi_n, dtype=np.float32)) ** 2
+            l_seg[:fi_n] *= curve_in
+            r_seg[:fi_n] *= curve_in
+        else:
+            # Tiny 10ms anti-click micro-fade
+            micro = min(int(0.010 * SAMPLE_RATE), target_len // 4)
+            if micro > 4:
+                c_m = np.linspace(0.0, 1.0, micro, dtype=np.float32)
+                l_seg[:micro] *= c_m
+                r_seg[:micro] *= c_m
+
+        # Raised-cosine fade-out (matches outgoing transition overlap)
+        fo_n = min(int(round(fade_out_sec * SAMPLE_RATE)), target_len // 2)
+        if fo_n > 16:
+            curve_out = np.cos(np.linspace(0.0, np.pi * 0.5, fo_n, dtype=np.float32)) ** 2
+            l_seg[-fo_n:] *= curve_out
+            r_seg[-fo_n:] *= curve_out
+        else:
+            micro = min(int(0.010 * SAMPLE_RATE), target_len // 4)
+            if micro > 4:
+                c_m = np.linspace(1.0, 0.0, micro, dtype=np.float32)
+                l_seg[-micro:] *= c_m
+                r_seg[-micro:] *= c_m
+
+        idx0 = max(0, int(round(start_sec * SAMPLE_RATE)))
+        idx1 = min(total_samples, idx0 + target_len)
+        copy_n = idx1 - idx0
+        if copy_n > 0:
+            voice_l[idx0:idx1] += l_seg[:copy_n]
+            voice_r[idx0:idx1] += r_seg[:copy_n]
+            has_clip_audio = True
+
+    # 2. Mix synthesized transition SFX
+    sfx_l = np.zeros(total_samples, dtype=np.float32)
+    sfx_r = np.zeros(total_samples, dtype=np.float32)
+    has_sfx = False
+    if enable_sfx and transition_log:
+        for tr in transition_log:
+            t_type = tr.get("type", "crossfade")
+            start_sec = float(tr.get("start_sec", 0.0))
+            dur_sec = max(float(tr.get("duration_sec", 0.45)), 0.25)
+            sfx_kind = map_transition_to_sfx_kind(t_type)
+            l_s, r_s = _synthesize_sfx(sfx_kind, duration_sec=dur_sec, sr=SAMPLE_RATE)
+            idx0 = max(0, int(round(start_sec * SAMPLE_RATE)))
+            idx1 = min(total_samples, idx0 + l_s.size)
+            seg_len = idx1 - idx0
+            if seg_len > 0:
+                sfx_l[idx0:idx1] += l_s[:seg_len] * float(sfx_volume)
+                sfx_r[idx0:idx1] += r_s[:seg_len] * float(sfx_volume)
+                has_sfx = True
+
+    # 3. Mix external background music with optional auto-ducking under video clip audio
+    mus_l = np.zeros(total_samples, dtype=np.float32)
+    mus_r = np.zeros(total_samples, dtype=np.float32)
+    has_music = False
+    if isinstance(audio_cfg, dict) and audio_cfg.get("path") and os.path.exists(audio_cfg.get("path", "")):
+        m_start = float(audio_cfg.get("start_sec", 0.0))
+        m_vol = float(audio_cfg.get("volume", 0.75 if has_clip_audio else 0.90))
+        fade_out_sec = float(audio_cfg.get("fade_out_sec", 1.2))
+        auto_duck = bool(audio_cfg.get("duck_under_video_audio", True))
+
+        ml, mr = decode_stereo_pcm(audio_cfg["path"], sr=SAMPLE_RATE, start_sec=m_start, duration_sec=total_duration_sec + 1.0)
+        if ml is not None and ml.size > 0:
+            copy_n = min(total_samples, ml.size)
+            mus_l[:copy_n] = ml[:copy_n] * m_vol
+            mus_r[:copy_n] = mr[:copy_n] * m_vol
+
+            if auto_duck and has_clip_audio:
+                # Compute smooth speech envelope over ~180ms window to duck music when video clip audio is active
+                win_len = int(0.18 * SAMPLE_RATE)
+                voice_energy = np.abs(voice_l) + np.abs(voice_r)
+                kernel = np.ones(win_len, dtype=np.float32) / float(win_len)
+                env = np.convolve(voice_energy, kernel, mode="same")
+                duck_gain = np.clip(1.0 - (env * 4.5), 0.25, 1.0).astype(np.float32)
+                mus_l *= duck_gain
+                mus_r *= duck_gain
+
+            fo_n = min(int(round(fade_out_sec * SAMPLE_RATE)), total_samples // 2)
+            if fo_n > 16:
+                f_curve = np.linspace(1.0, 0.0, fo_n, dtype=np.float32)
+                mus_l[-fo_n:] *= f_curve
+                mus_r[-fo_n:] *= f_curve
+            has_music = True
+
+    if not has_clip_audio and not has_sfx and not has_music:
+        return False
+
+    mix_l = voice_l + sfx_l + mus_l
+    mix_r = voice_r + sfx_r + mus_r
+
+    # Soft knee limiter so peaks never clip above 0.96
+    mix_l = np.tanh(mix_l * 1.05) * 0.95
+    mix_r = np.tanh(mix_r * 1.05) * 0.95
+
+    _write_stereo_wav(output_wav_path, mix_l, mix_r, sr=SAMPLE_RATE)
+    return True
+
+
+# ==============================================================================
+# ROMANIAN SPEECH-TO-TEXT (WHISPER) & SUBTITLE (.SRT / TIMELINE) ENGINE
+# ==============================================================================
+
+WHISPER_CACHE_DIR = r"D:\VideoAIEditingLocal\models\whisper"
+os.makedirs(WHISPER_CACHE_DIR, exist_ok=True)
+_WHISPER_MODELS = {}
+
+
+def normalize_romanian_diacritics(text):
+    """Normalizes legacy cedilla ș/ț (ş/ţ) to standard modern Romanian comma-below characters (ș/ț)."""
+    if not text:
+        return ""
+    replacements = {
+        "\u015f": "\u0219",  # ş -> ș
+        "\u015e": "\u0218",  # Ş -> Ș
+        "\u0163": "\u021b",  # ţ -> ț
+        "\u0162": "\u021a",  # Ţ -> Ț
+    }
+    out = str(text)
+    for k, v in replacements.items():
+        out = out.replace(k, v)
+    return out.strip()
+
+
+def format_srt_timestamp(seconds):
+    """Formats float seconds into standard SRT timestamp 'HH:MM:SS,mmm'."""
+    ms_total = max(0, int(round(float(seconds) * 1000.0)))
+    hrs = ms_total // 3_600_000
+    ms_total %= 3_600_000
+    mins = ms_total // 60_000
+    ms_total %= 60_000
+    secs = ms_total // 1000
+    ms = ms_total % 1000
+    return f"{hrs:02d}:{mins:02d}:{secs:02d},{ms:03d}"
+
+
+def write_srt_file(subtitles, srt_path):
+    """Writes a list of subtitle dicts [{'start_sec', 'end_sec', 'text'}] to a UTF-8 .srt file."""
+    os.makedirs(os.path.dirname(os.path.abspath(srt_path)), exist_ok=True)
+    lines = []
+    for idx, sub in enumerate(subtitles, start=1):
+        t0 = format_srt_timestamp(sub.get("start_sec", 0.0))
+        t1 = format_srt_timestamp(sub.get("end_sec", 2.0))
+        txt = normalize_romanian_diacritics(sub.get("text", ""))
+        if not txt:
+            continue
+        lines.append(f"{idx}\n{t0} --> {t1}\n{txt}\n")
+    with open(srt_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return srt_path
+
+
+def parse_srt_file(srt_path):
+    """Parses a standard UTF-8 .srt file into [{'start_sec', 'end_sec', 'text'}]."""
+    import re
+    if not srt_path or not os.path.exists(srt_path):
+        return []
+    with open(srt_path, "r", encoding="utf-8-sig") as f:
+        content = f.read()
+
+    blocks = re.split(r"\n\s*\n", content.strip())
+    cues = []
+    time_re = re.compile(
+        r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})"
+    )
+    for b in blocks:
+        b_lines = [ln.strip() for ln in b.strip().splitlines() if ln.strip()]
+        if len(b_lines) < 2:
+            continue
+        m = None
+        text_start_idx = 1
+        for i, ln in enumerate(b_lines[:2]):
+            m = time_re.search(ln)
+            if m:
+                text_start_idx = i + 1
+                break
+        if not m or text_start_idx >= len(b_lines):
+            continue
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = [int(x) for x in m.groups()]
+        t0 = h1 * 3600 + m1 * 60 + s1 + ms1 / 1000.0
+        t1 = h2 * 3600 + m2 * 60 + s2 + ms2 / 1000.0
+        txt = normalize_romanian_diacritics(" ".join(b_lines[text_start_idx:]))
+        if txt:
+            cues.append({"start_sec": round(t0, 3), "end_sec": round(t1, 3), "text": txt})
+    return cues
+
+
+def _get_whisper_model(model_size="small"):
+    global _WHISPER_MODELS
+    if model_size not in _WHISPER_MODELS:
+        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+        os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+        from faster_whisper import WhisperModel
+        _WHISPER_MODELS[model_size] = WhisperModel(
+            model_size,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=min(os.cpu_count() or 8, 8),
+            download_root=WHISPER_CACHE_DIR,
+        )
+    return _WHISPER_MODELS[model_size]
+
+
+def transcribe_media_ro(
+    media_path,
+    language="ro",
+    model_size="small",
+    max_words_per_cue=6,
+    max_chars_per_cue=38,
+    start_offset_sec=0.0,
+    clip_start_sec=0.0,
+    clip_duration_sec=None,
+):
+    """Transcribes Romanian (or any language) speech from a video/audio file using faster-whisper
+    with word-level timestamps, and groups words into clean Instagram Reel subtitle cues."""
+    if not os.path.exists(media_path):
+        raise FileNotFoundError(f"Media file not found: {media_path}")
+
+    # Extract 16kHz mono WAV slice via FFmpeg for exact trim alignment
+    import tempfile
+    ffmpeg_exe = get_ffmpeg_exe()
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+        wav_path = tmp_wav.name
+
+    try:
+        cmd = [ffmpeg_exe, "-y"]
+        if clip_start_sec > 0:
+            cmd += ["-ss", f"{clip_start_sec:.3f}"]
+        cmd += ["-i", media_path]
+        if clip_duration_sec is not None and clip_duration_sec > 0:
+            cmd += ["-t", f"{clip_duration_sec:.3f}"]
+        cmd += ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav_path]
+        res = subprocess.run(cmd, capture_output=True)
+        if res.returncode != 0 or not os.path.exists(wav_path) or os.path.getsize(wav_path) < 1024:
+            return {"language": language, "cues": [], "full_text": "", "note": "No audio stream or silent clip"}
+
+        # Read 16kHz mono PCM WAV directly into float32 array (bypasses PyAV version incompatibilities)
+        import wave
+        with wave.open(wav_path, "rb") as wf:
+            raw_pcm = wf.readframes(wf.getnframes())
+        audio_np = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        if audio_np.size < 1600:
+            return {"language": language, "cues": [], "full_text": "", "note": "Audio clip too short"}
+
+        model = _get_whisper_model(model_size=model_size)
+        segments, info = model.transcribe(
+            audio_np,
+            language=language if language != "auto" else None,
+            beam_size=5,
+            vad_filter=True,
+            word_timestamps=True,
+        )
+
+        cues = []
+        full_parts = []
+        for seg in segments:
+            seg_text = normalize_romanian_diacritics(seg.text)
+            if seg_text:
+                full_parts.append(seg_text)
+
+            words = getattr(seg, "words", None) or []
+            if not words:
+                if seg_text:
+                    cues.append({
+                        "start_sec": round(float(seg.start) + start_offset_sec, 3),
+                        "end_sec": round(float(seg.end) + start_offset_sec, 3),
+                        "text": seg_text,
+                    })
+                continue
+
+            # Group words into clean Instagram Reels chunks (max_words_per_cue or max_chars_per_cue)
+            buf_words = []
+            buf_chars = 0
+            for w_obj in words:
+                w_txt = normalize_romanian_diacritics(w_obj.word)
+                if not w_txt:
+                    continue
+                w_start = round(float(w_obj.start) + start_offset_sec, 3)
+                w_end = round(float(w_obj.end) + start_offset_sec, 3)
+
+                if buf_words and (
+                    len(buf_words) >= max_words_per_cue
+                    or (buf_chars + 1 + len(w_txt)) > max_chars_per_cue
+                    or (w_start - buf_words[-1]["end_sec"]) > 0.65
+                ):
+                    cues.append({
+                        "start_sec": buf_words[0]["start_sec"],
+                        "end_sec": max(buf_words[-1]["end_sec"], round(buf_words[0]["start_sec"] + 0.65, 3)),
+                        "text": " ".join(x["word"] for x in buf_words),
+                        "words": buf_words,
+                    })
+                    buf_words = []
+                    buf_chars = 0
+
+                buf_words.append({"word": w_txt, "start_sec": w_start, "end_sec": w_end})
+                buf_chars += len(w_txt) + (1 if buf_chars > 0 else 0)
+
+            if buf_words:
+                cues.append({
+                    "start_sec": buf_words[0]["start_sec"],
+                    "end_sec": max(buf_words[-1]["end_sec"], round(buf_words[0]["start_sec"] + 0.65, 3)),
+                    "text": " ".join(x["word"] for x in buf_words),
+                    "words": buf_words,
+                })
+
+        return {
+            "path": os.path.abspath(media_path),
+            "language": getattr(info, "language", language),
+            "language_probability": round(float(getattr(info, "language_probability", 1.0)), 3),
+            "full_text": " ".join(full_parts),
+            "cue_count": len(cues),
+            "cues": cues,
+        }
+    finally:
+        if os.path.exists(wav_path):
+            try:
+                os.remove(wav_path)
+            except Exception:
+                pass
