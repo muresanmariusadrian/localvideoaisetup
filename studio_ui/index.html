@@ -407,7 +407,7 @@
 
       <div class="stage-toggles">
         <label><input type="checkbox" id="safeZoneToggle" onchange="toggleSafeZone(this.checked)" style="accent-color:var(--rose);" /> IG Safe Zone</label>
-        <label><input type="checkbox" id="liveSubToggle" checked onchange="toggleLiveSubs(this.checked)" style="accent-color:var(--accent);" /> Live Subtitles</label>
+        <label><input type="checkbox" id="liveSubToggle" onchange="toggleLiveSubs(this.checked)" style="accent-color:var(--accent);" /> Live Subtitles Preview</label>
       </div>
 
       <div class="timeline-box">
@@ -767,7 +767,7 @@
       if (musPath) document.getElementById('globalMusicVol').value = currentTimeline.audio.volume ?? 0.35;
 
       syncStageAspect();
-      syncColorAdjustUI();
+      syncColorAdjustUI(false);
       renderStoryboard();
       renderSubtitlesEditor();
 
@@ -1020,7 +1020,7 @@
     }
 
     /* COLOR & TONE */
-    function syncColorAdjustUI() {
+    function syncColorAdjustUI(applyCssPreview = true) {
       const ca = currentTimeline.color_adjust || {};
       let active = 0;
       COLOR_KEYS.forEach(k => {
@@ -1032,17 +1032,18 @@
         if (Math.abs(v) >= 1) active++;
       });
       document.getElementById('toneActiveBadge').textContent = active ? `(${active} active)` : '';
-      applyLiveFilter();
+      if (applyCssPreview) applyLiveFilter();
+      else document.getElementById('studioPlayer').style.filter = '';
     }
     function onColorAdjustInput(key, val) {
       const v = Math.round(Number(val) || 0);
       if (!currentTimeline.color_adjust || typeof currentTimeline.color_adjust !== 'object') currentTimeline.color_adjust = {};
       currentTimeline.color_adjust[key] = v;
-      syncColorAdjustUI();
+      syncColorAdjustUI(true);
     }
     function resetColorAdjust() {
       currentTimeline.color_adjust = {};
-      syncColorAdjustUI();
+      syncColorAdjustUI(true);
       showToast('Color & Tone reset');
     }
     function applyLiveFilter() {
@@ -1072,10 +1073,12 @@
     function onSubtitleStyleChange(val) {
       currentTimeline.subtitle_style = val;
       (currentTimeline.subtitles || []).forEach(c => { c.style = val; });
+      document.getElementById('liveSubToggle').checked = true;
       updateLiveSubtitle();
     }
     function onSubtitlePropChange(key, val) {
       currentTimeline[key] = val;
+      document.getElementById('liveSubToggle').checked = true;
       syncSubtitleControlsUI();
     }
     function renderSubtitlesEditor() {
@@ -1247,6 +1250,9 @@
       if (!ex) return;
       activeSliceOffset = 0;
       const vid = document.getElementById('studioPlayer');
+      vid.style.filter = '';
+      document.getElementById('liveSubToggle').checked = false;
+      updateLiveSubtitle();
       document.getElementById('videoEmptyState').classList.remove('active');
       vid.src = ex.video_url;
       document.getElementById('playerLabel').textContent = ex.filename;
@@ -1287,6 +1293,9 @@
           renderExports();
           activeSliceOffset = sliceOpts ? Math.max(0, sliceOpts.around_sec - (sliceOpts.window_sec / 2)) : 0;
           const vid = document.getElementById('studioPlayer');
+          vid.style.filter = '';
+          document.getElementById('liveSubToggle').checked = false;
+          updateLiveSubtitle();
           document.getElementById('videoEmptyState').classList.remove('active');
           vid.src = st.video_url;
           vid.play().catch(() => {});
