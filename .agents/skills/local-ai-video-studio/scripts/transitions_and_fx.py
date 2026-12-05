@@ -1140,6 +1140,88 @@ def build_subtitle_plate(
     return res_tuple
 
 
+_FACE_CASCADE = None
+
+
+def detect_face_center_norm(frame_bgr, fallback_xy=(0.5, 0.38)):
+    """Detects the primary face center as normalized (fx, fy) in [0..1] for 1.3x emphasis zoom."""
+    global _FACE_CASCADE
+    try:
+        if _FACE_CASCADE is None:
+            xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+            if os.path.exists(xml_path):
+                _FACE_CASCADE = cv2.CascadeClassifier(xml_path)
+        if _FACE_CASCADE is not None and not _FACE_CASCADE.empty():
+            h, w = frame_bgr.shape[:2]
+            scale = 480.0 / float(max(w, h))
+            sw, sh = max(int(w * scale), 64), max(int(h * scale), 64)
+            gray = cv2.cvtColor(cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+            faces = _FACE_CASCADE.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(28, 28))
+            if len(faces) > 0:
+                # Pick largest face
+                x, y, fw, fh = max(faces, key=lambda b: b[2] * b[3])
+                fx = float(np.clip((x + fw * 0.5) / float(sw), 0.15, 0.85))
+                fy = float(np.clip((y + fh * 0.45) / float(sh), 0.15, 0.85))
+                return (round(fx, 3), round(fy, 3))
+    except Exception:
+        pass
+    return (float(fallback_xy[0]), float(fallback_xy[1]))
+
+
+def apply_zoom_moments(frame_bgr, t_sec, zoom_moments, default_focus_xy=(0.5, 0.38)):
+    """Applies timed emphasis zoom-ins (e.g. 1.3x punch-in on the speaker's face) at timestamp `t_sec`.
+    Supports mode='smooth' (0.28s ease-in/out) or mode='cut' (instant punch-in)."""
+    if not zoom_moments:
+        return frame_bgr
+
+    active = None
+    for zm in zoom_moments:
+        s0 = float(zm.get("start_sec", 0.0))
+        s1 = float(zm.get("end_sec", 0.0))
+        if s0 <= t_sec <= s1 and s1 > s0:
+            active = zm
+            break
+    if active is None:
+        return frame_bgr
+
+    target_scale = float(np.clip(float(active.get("scale", 1.3)), 1.0, 2.2))
+    if target_scale <= 1.005:
+        return frame_bgr
+
+    mode = str(active.get("mode", "smooth")).lower().strip()
+    s0 = float(active["start_sec"])
+    s1 = float(active["end_sec"])
+    if mode == "cut":
+        cur_scale = target_scale
+    else:
+        ramp = min(0.28, (s1 - s0) * 0.30)
+        if ramp > 1e-3 and (t_sec - s0) < ramp:
+            p = smootherstep((t_sec - s0) / ramp)
+        elif ramp > 1e-3 and (s1 - t_sec) < ramp:
+            p = smootherstep((s1 - t_sec) / ramp)
+        else:
+            p = 1.0
+        cur_scale = 1.0 + (target_scale - 1.0) * p
+
+    if cur_scale <= 1.002:
+        return frame_bgr
+
+    fxy = active.get("focus_xy") or default_focus_xy
+    fx = float(np.clip(float(fxy[0]), 0.10, 0.90))
+    fy = float(np.clip(float(fxy[1]), 0.10, 0.90))
+
+    h, w = frame_bgr.shape[:2]
+    crop_w = max(int(round(w / cur_scale)), 64)
+    crop_h = max(int(round(h / cur_scale)), 64)
+    cx = int(round(fx * w))
+    cy = int(round(fy * h))
+    x0 = int(np.clip(cx - crop_w // 2, 0, max(w - crop_w, 0)))
+    y0 = int(np.clip(cy - crop_h // 2, 0, max(h - crop_h, 0)))
+
+    cropped = frame_bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
+    return cv2.resize(cropped, (w, h), interpolation=cv2.INTER_LANCZOS4)
+
+
 def composite_subtitle_on_frame(
     frame_bgr,
     t_sec,

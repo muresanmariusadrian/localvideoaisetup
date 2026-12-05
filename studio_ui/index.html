@@ -258,6 +258,33 @@
     .panel-title { margin: 0; font-size: 14px; font-weight: 700; }
     .panel-sub { font-size: 11.5px; color: var(--text-muted); }
 
+    /* CALM COLLAPSIBLE ACCORDIONS */
+    details.acc-panel {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+    }
+    details.acc-panel > summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 13px 15px;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      font-weight: 700; font-size: 13.5px;
+      user-select: none;
+    }
+    details.acc-panel > summary::-webkit-details-marker { display: none; }
+    details.acc-panel > summary:hover { background: rgba(255, 255, 255, 0.02); }
+    details.acc-panel[open] > summary { border-bottom: 1px solid var(--border); }
+    .acc-meta { font-size: 11.5px; font-weight: 600; color: var(--accent); }
+    .acc-body { padding: 14px 15px; display: flex; flex-direction: column; gap: 12px; }
+    .zoom-chip {
+      display: inline-flex; align-items: center; gap: 6px;
+      background: var(--accent-soft); border: 1px solid rgba(217, 155, 102, 0.35);
+      color: var(--accent); border-radius: 99px; padding: 3px 10px; font-size: 11.5px; font-weight: 600;
+    }
+    .zoom-chip button { background: none; border: none; color: var(--rose); cursor: pointer; padding: 0; font-weight: 700; }
+
     /* GALLERY */
     .gallery-grid {
       display: grid;
@@ -463,11 +490,16 @@
         </div>
       </div>
 
-      <!-- TAB 2: EDIT -->
-      <div id="secEdit" style="display:flex; flex-direction:column; gap:12px;">
-        <div class="panel" style="padding:10px 14px;">
-          <div class="panel-head">
-            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <!-- TAB 2: EDIT (CALM SINGLE-OPEN ACCORDIONS) -->
+      <div id="secEdit" style="display:flex; flex-direction:column; gap:10px;">
+        <!-- 1. CLIPS, CUTS & 1.3x FACE ZOOM -->
+        <details class="acc-panel" name="edit-acc" open>
+          <summary>
+            <span>1. Clips, Cuts & Zoom</span>
+            <span class="acc-meta" id="clipsAccMeta">0 clips</span>
+          </summary>
+          <div class="acc-body">
+            <div class="panel-head">
               <select id="globalFormatSelect" onchange="onGlobalFormatChange(this.value)">
                 <option value="9:16|25">Reel 9:16 • 25fps Cinematic</option>
                 <option value="9:16_4k|25">Reel 9:16 4K • 25fps</option>
@@ -476,129 +508,146 @@
                 <option value="16:9|25">Landscape 16:9 • 25fps</option>
                 <option value="4k|25">Landscape 4K • 25fps</option>
               </select>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button class="btn btn-soft btn-sm" onclick="addZoomMomentAtPlayhead()" title="Add 1.3x emphasis zoom on face at current playhead">🔍 +1.3× Face Zoom</button>
+                <button class="btn btn-sm" onclick="switchTab('media')">+ Add Clips</button>
+              </div>
             </div>
-            <button class="btn btn-sm" onclick="switchTab('media')">+ Add Clips</button>
+            <div id="zoomMomentsWrap" style="display:none; flex-wrap:wrap; gap:6px; align-items:center;"></div>
+            <div id="secStoryboard" style="display:flex; flex-direction:column; gap:6px;"></div>
           </div>
-        </div>
+        </details>
 
-        <!-- CLIPS & CUTTING -->
-        <div id="secStoryboard" style="display:flex; flex-direction:column; gap:6px;"></div>
-
-        <!-- COLOR & TONE -->
-        <div class="panel" id="colorTonePanel">
-          <div class="panel-head">
-            <div>
-              <h3 class="panel-title">Color & Tone <span id="toneActiveBadge" style="font-size:11.5px; color:var(--accent); font-weight:600;"></span></h3>
+        <!-- 2. COLOR & TONE -->
+        <details class="acc-panel" name="edit-acc" id="colorTonePanel">
+          <summary>
+            <span>2. Color & Tone</span>
+            <span class="acc-meta" id="toneActiveBadge">Neutral</span>
+          </summary>
+          <div class="acc-body">
+            <div class="panel-head">
               <div class="panel-sub">Double-click any slider to reset • S-Cinetone safe</div>
-            </div>
-            <div style="display:flex; gap:6px;">
-              <button class="btn btn-sm" onclick="resetColorAdjust()">Reset</button>
-              <button class="btn btn-soft btn-sm" onclick="triggerSliceRender()">⚡ 2.5s Check</button>
-            </div>
-          </div>
-
-          <div class="tone-grid">
-            <div class="tone-row">
-              <div class="tone-head"><span>Brightness</span><span class="tone-val" id="val_brightness">0</span></div>
-              <input type="range" id="sl_brightness" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('brightness', this.value)" ondblclick="onColorAdjustInput('brightness', 0)" />
-            </div>
-            <div class="tone-row">
-              <div class="tone-head"><span>Contrast</span><span class="tone-val" id="val_contrast">0</span></div>
-              <input type="range" id="sl_contrast" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('contrast', this.value)" ondblclick="onColorAdjustInput('contrast', 0)" />
-            </div>
-            <div class="tone-row">
-              <div class="tone-head"><span>Saturation</span><span class="tone-val" id="val_saturation">0</span></div>
-              <input type="range" id="sl_saturation" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('saturation', this.value)" ondblclick="onColorAdjustInput('saturation', 0)" />
-            </div>
-            <div class="tone-row">
-              <div class="tone-head"><span>Highlights</span><span class="tone-val" id="val_highlights">0</span></div>
-              <input type="range" id="sl_highlights" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('highlights', this.value)" ondblclick="onColorAdjustInput('highlights', 0)" />
-            </div>
-            <div class="tone-row">
-              <div class="tone-head"><span>Shadows</span><span class="tone-val" id="val_shadows">0</span></div>
-              <input type="range" id="sl_shadows" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('shadows', this.value)" ondblclick="onColorAdjustInput('shadows', 0)" />
-            </div>
-            <div class="tone-row">
-              <div class="tone-head"><span>Clarity</span><span class="tone-val" id="val_clarity">0</span></div>
-              <input type="range" id="sl_clarity" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('clarity', this.value)" ondblclick="onColorAdjustInput('clarity', 0)" />
-            </div>
-          </div>
-
-          <details style="border-top:1px solid var(--border); padding-top:8px;">
-            <summary style="cursor:pointer; font-size:12px; font-weight:600; color:var(--text-muted);">Optional: Denoise & Dehaze</summary>
-            <div class="tone-grid" style="margin-top:8px;">
-              <div class="tone-row">
-                <div class="tone-head"><span>Denoise</span><span class="tone-val" id="val_denoise">0</span></div>
-                <input type="range" id="sl_denoise" min="0" max="100" step="1" value="0" oninput="onColorAdjustInput('denoise', this.value)" ondblclick="onColorAdjustInput('denoise', 0)" />
-              </div>
-              <div class="tone-row">
-                <div class="tone-head"><span>Dehaze</span><span class="tone-val" id="val_dehaze">0</span></div>
-                <input type="range" id="sl_dehaze" min="0" max="100" step="1" value="0" oninput="onColorAdjustInput('dehaze', this.value)" ondblclick="onColorAdjustInput('dehaze', 0)" />
+              <div style="display:flex; gap:6px;">
+                <button class="btn btn-sm" onclick="resetColorAdjust()">Reset</button>
+                <button class="btn btn-soft btn-sm" onclick="triggerSliceRender()">⚡ 2.5s Check</button>
               </div>
             </div>
-          </details>
-        </div>
 
-        <!-- SUBTITLES (RO) -->
-        <div class="panel">
-          <div class="panel-head">
-            <h3 class="panel-title">Subtitles (<span id="subCountBadge">0</span>)</h3>
-            <div style="display:flex; gap:6px;">
-              <button class="btn btn-soft btn-sm" onclick="triggerAutoTranscribe()">🎙️ Auto-Transcribe (RO)</button>
-              <button class="btn btn-sm" onclick="addSubtitleCue()">+ Add Cue</button>
-            </div>
-          </div>
-
-          <div class="sub-controls">
-            <div class="field">
-              <label>Style</label>
-              <select id="globalSubtitleStyleSelect" onchange="onSubtitleStyleChange(this.value)">
-                <option value="clean_minimal">Clean Minimal (No Background)</option>
-                <option value="instagram_clean">Instagram Dark Pill</option>
-                <option value="reel_karaoke">Karaoke Highlight</option>
-                <option value="cinema_yellow">Cinema Yellow</option>
-              </select>
-            </div>
-            <div class="field">
-              <label>Font</label>
-              <select id="globalSubtitleFontSelect" onchange="onSubtitlePropChange('subtitle_font', this.value)">
-                <option value="bahnschrift">Bahnschrift (Modern Clean)</option>
-                <option value="segoe">Segoe UI (Soft Sans)</option>
-                <option value="georgia">Georgia (Editorial Serif)</option>
-                <option value="calibri">Calibri (Light Sans)</option>
-                <option value="arial">Arial (Classic)</option>
-              </select>
-            </div>
-            <div class="tone-row">
-              <div class="tone-head"><span>Vertical Position (Y)</span><span class="tone-val" id="val_sub_y">74%</span></div>
-              <input type="range" id="sl_sub_y" min="12" max="88" step="1" value="74" oninput="onSubtitlePropChange('subtitle_y_pct', parseInt(this.value, 10))" ondblclick="onSubtitlePropChange('subtitle_y_pct', 74)" />
-            </div>
-            <div style="display:grid; grid-template-columns: minmax(0,1fr) 74px; gap:8px; align-items:end;">
+            <div class="tone-grid">
               <div class="tone-row">
-                <div class="tone-head"><span>Font Size</span><span class="tone-val" id="val_sub_size">46</span></div>
-                <input type="range" id="sl_sub_size" min="28" max="72" step="1" value="46" oninput="onSubtitlePropChange('subtitle_size', parseInt(this.value, 10))" ondblclick="onSubtitlePropChange('subtitle_size', 46)" />
+                <div class="tone-head"><span>Brightness</span><span class="tone-val" id="val_brightness">0</span></div>
+                <input type="range" id="sl_brightness" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('brightness', this.value)" ondblclick="onColorAdjustInput('brightness', 0)" />
+              </div>
+              <div class="tone-row">
+                <div class="tone-head"><span>Contrast</span><span class="tone-val" id="val_contrast">0</span></div>
+                <input type="range" id="sl_contrast" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('contrast', this.value)" ondblclick="onColorAdjustInput('contrast', 0)" />
+              </div>
+              <div class="tone-row">
+                <div class="tone-head"><span>Saturation</span><span class="tone-val" id="val_saturation">0</span></div>
+                <input type="range" id="sl_saturation" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('saturation', this.value)" ondblclick="onColorAdjustInput('saturation', 0)" />
+              </div>
+              <div class="tone-row">
+                <div class="tone-head"><span>Highlights</span><span class="tone-val" id="val_highlights">0</span></div>
+                <input type="range" id="sl_highlights" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('highlights', this.value)" ondblclick="onColorAdjustInput('highlights', 0)" />
+              </div>
+              <div class="tone-row">
+                <div class="tone-head"><span>Shadows</span><span class="tone-val" id="val_shadows">0</span></div>
+                <input type="range" id="sl_shadows" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('shadows', this.value)" ondblclick="onColorAdjustInput('shadows', 0)" />
+              </div>
+              <div class="tone-row">
+                <div class="tone-head"><span>Clarity</span><span class="tone-val" id="val_clarity">0</span></div>
+                <input type="range" id="sl_clarity" min="-100" max="100" step="1" value="0" oninput="onColorAdjustInput('clarity', this.value)" ondblclick="onColorAdjustInput('clarity', 0)" />
+              </div>
+            </div>
+
+            <details style="border-top:1px solid var(--border); padding-top:8px;">
+              <summary style="cursor:pointer; font-size:12px; font-weight:600; color:var(--text-muted);">Optional: Denoise & Dehaze</summary>
+              <div class="tone-grid" style="margin-top:8px;">
+                <div class="tone-row">
+                  <div class="tone-head"><span>Denoise</span><span class="tone-val" id="val_denoise">0</span></div>
+                  <input type="range" id="sl_denoise" min="0" max="100" step="1" value="0" oninput="onColorAdjustInput('denoise', this.value)" ondblclick="onColorAdjustInput('denoise', 0)" />
+                </div>
+                <div class="tone-row">
+                  <div class="tone-head"><span>Dehaze</span><span class="tone-val" id="val_dehaze">0</span></div>
+                  <input type="range" id="sl_dehaze" min="0" max="100" step="1" value="0" oninput="onColorAdjustInput('dehaze', this.value)" ondblclick="onColorAdjustInput('dehaze', 0)" />
+                </div>
+              </div>
+            </details>
+          </div>
+        </details>
+
+        <!-- 3. SUBTITLES (RO) -->
+        <details class="acc-panel" name="edit-acc">
+          <summary>
+            <span>3. Subtitles (RO)</span>
+            <span class="acc-meta"><span id="subCountBadge">0</span> cues</span>
+          </summary>
+          <div class="acc-body">
+            <div class="panel-head">
+              <div class="panel-sub">Whisper Large-v3-Turbo (local Romanian)</div>
+              <div style="display:flex; gap:6px;">
+                <button class="btn btn-soft btn-sm" onclick="triggerAutoTranscribe()">🎙️ Auto-Transcribe (RO)</button>
+                <button class="btn btn-sm" onclick="addSubtitleCue()">+ Add Cue</button>
+              </div>
+            </div>
+
+            <div class="sub-controls">
+              <div class="field">
+                <label>Style</label>
+                <select id="globalSubtitleStyleSelect" onchange="onSubtitleStyleChange(this.value)">
+                  <option value="clean_minimal">Clean Minimal (No Background)</option>
+                  <option value="instagram_clean">Instagram Dark Pill</option>
+                  <option value="reel_karaoke">Karaoke Highlight</option>
+                  <option value="cinema_yellow">Cinema Yellow</option>
+                </select>
               </div>
               <div class="field">
-                <label>Color</label>
-                <input type="color" id="globalSubtitleColorPicker" value="#FAF9F6" style="width:100%; height:30px; padding:2px; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; cursor:pointer;" oninput="onSubtitlePropChange('subtitle_color', this.value)" />
+                <label>Font</label>
+                <select id="globalSubtitleFontSelect" onchange="onSubtitlePropChange('subtitle_font', this.value)">
+                  <option value="bahnschrift">Bahnschrift (Modern Clean)</option>
+                  <option value="segoe">Segoe UI (Soft Sans)</option>
+                  <option value="georgia">Georgia (Editorial Serif)</option>
+                  <option value="calibri">Calibri (Light Sans)</option>
+                  <option value="arial">Arial (Classic)</option>
+                </select>
+              </div>
+              <div class="tone-row">
+                <div class="tone-head"><span>Vertical Position (Y)</span><span class="tone-val" id="val_sub_y">74%</span></div>
+                <input type="range" id="sl_sub_y" min="12" max="88" step="1" value="74" oninput="onSubtitlePropChange('subtitle_y_pct', parseInt(this.value, 10))" ondblclick="onSubtitlePropChange('subtitle_y_pct', 74)" />
+              </div>
+              <div style="display:grid; grid-template-columns: minmax(0,1fr) 74px; gap:8px; align-items:end;">
+                <div class="tone-row">
+                  <div class="tone-head"><span>Font Size</span><span class="tone-val" id="val_sub_size">46</span></div>
+                  <input type="range" id="sl_sub_size" min="28" max="72" step="1" value="46" oninput="onSubtitlePropChange('subtitle_size', parseInt(this.value, 10))" ondblclick="onSubtitlePropChange('subtitle_size', 46)" />
+                </div>
+                <div class="field">
+                  <label>Color</label>
+                  <input type="color" id="globalSubtitleColorPicker" value="#FAF9F6" style="width:100%; height:30px; padding:2px; background:var(--bg-input); border:1px solid var(--border); border-radius:6px; cursor:pointer;" oninput="onSubtitlePropChange('subtitle_color', this.value)" />
+                </div>
               </div>
             </div>
+
+            <div id="subCuesList" style="display:flex; flex-direction:column; gap:6px;"></div>
           </div>
+        </details>
 
-          <div id="subCuesList" style="display:flex; flex-direction:column; gap:6px;"></div>
-
-          <details style="border-top:1px solid var(--border); padding-top:8px;">
-            <summary style="cursor:pointer; font-size:12px; font-weight:600; color:var(--text-muted);">Optional: Background Music</summary>
-            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px;">
+        <!-- 4. OPTIONAL MUSIC -->
+        <details class="acc-panel" name="edit-acc">
+          <summary>
+            <span>4. Background Music (Optional)</span>
+            <span class="acc-meta" id="musicAccMeta">Off</span>
+          </summary>
+          <div class="acc-body">
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
               <select id="globalMusicSelect" style="flex:1;" onchange="onMusicTrackChange(this.value)">
                 <option value="">No music</option>
               </select>
               <label style="font-size:12px; color:var(--text-muted); display:inline-flex; align-items:center; gap:5px;">
-                Vol: <input type="range" id="globalMusicVol" min="0" max="1" step="0.05" value="0.35" style="width:90px; accent-color:var(--accent);" oninput="onMusicVolChange(this.value)" />
+                Vol: <input type="range" id="globalMusicVol" min="0" max="1" step="0.05" value="0.20" style="width:90px; accent-color:var(--accent);" oninput="onMusicVolChange(this.value)" />
               </label>
             </div>
-          </details>
-        </div>
+          </div>
+        </details>
       </div>
 
       <!-- TAB 3: EXPORT -->
@@ -744,6 +793,7 @@
       currentTimeline = data.timeline;
       if (!Array.isArray(currentTimeline.clips)) currentTimeline.clips = [];
       if (!Array.isArray(currentTimeline.subtitles)) currentTimeline.subtitles = [];
+      if (!Array.isArray(currentTimeline.zoom_moments)) currentTimeline.zoom_moments = [];
 
       document.getElementById('projectSelect').value = currentProjectName;
       document.getElementById('playerLabel').textContent = currentProjectName;
@@ -764,10 +814,12 @@
 
       const musPath = (currentTimeline.audio && currentTimeline.audio.path) || '';
       document.getElementById('globalMusicSelect').value = musPath;
-      if (musPath) document.getElementById('globalMusicVol').value = currentTimeline.audio.volume ?? 0.35;
+      document.getElementById('musicAccMeta').textContent = musPath ? musPath.split(/[\\/]/).pop() : 'Off';
+      if (musPath) document.getElementById('globalMusicVol').value = currentTimeline.audio.volume ?? 0.20;
 
       syncStageAspect();
       syncColorAdjustUI(false);
+      renderZoomMoments();
       renderStoryboard();
       renderSubtitlesEditor();
 
@@ -912,6 +964,9 @@
     function renderStoryboard() {
       const clips = currentTimeline.clips || [];
       document.getElementById('clipCountBadge').textContent = clips.length;
+      const zmCount = (currentTimeline.zoom_moments || []).length;
+      const cm = document.getElementById('clipsAccMeta');
+      if (cm) cm.textContent = `${clips.length} clip${clips.length === 1 ? '' : 's'}${zmCount ? ` • ${zmCount} zoom` : ''}`;
       const spans = computeSpans();
       renderTimelineBar(spans);
 
@@ -997,6 +1052,33 @@
       renderStoryboard();
     }
 
+    function renderZoomMoments() {
+      const wrap = document.getElementById('zoomMomentsWrap');
+      const zms = currentTimeline.zoom_moments || [];
+      if (!wrap) return;
+      if (!zms.length) { wrap.style.display = 'none'; wrap.innerHTML = ''; return; }
+      wrap.style.display = 'flex';
+      wrap.innerHTML = zms.map((z, i) => `
+        <span class="zoom-chip">🔍 ${Number(z.scale || 1.3).toFixed(1)}× (${Number(z.start_sec).toFixed(1)}s–${Number(z.end_sec).toFixed(1)}s)
+          <button onclick="removeZoomMoment(${i})" title="Remove zoom">✕</button>
+        </span>
+      `).join('');
+    }
+    function addZoomMomentAtPlayhead() {
+      if (!Array.isArray(currentTimeline.zoom_moments)) currentTimeline.zoom_moments = [];
+      const s0 = Number(activeTimeSec.toFixed(2));
+      const s1 = Number(Math.min(Math.max(totalDurationSec, s0 + 2.0), s0 + 2.2).toFixed(2));
+      currentTimeline.zoom_moments.push({ start_sec: s0, end_sec: s1, scale: 1.3, mode: 'smooth' });
+      renderZoomMoments();
+      renderStoryboard();
+      showToast(`🔍 Added 1.3× Face Zoom (${s0}s–${s1}s)`);
+    }
+    function removeZoomMoment(i) {
+      (currentTimeline.zoom_moments || []).splice(i, 1);
+      renderZoomMoments();
+      renderStoryboard();
+    }
+
     function splitClipAtPlayhead() {
       const spans = computeSpans();
       const t = activeTimeSec;
@@ -1031,7 +1113,7 @@
         if (lb) lb.textContent = v > 0 ? `+${v}` : `${v}`;
         if (Math.abs(v) >= 1) active++;
       });
-      document.getElementById('toneActiveBadge').textContent = active ? `(${active} active)` : '';
+      document.getElementById('toneActiveBadge').textContent = active ? `${active} active` : 'Neutral';
       if (applyCssPreview) applyLiveFilter();
       else document.getElementById('studioPlayer').style.filter = '';
     }
@@ -1140,8 +1222,9 @@
     }
 
     function onMusicTrackChange(path) {
+      document.getElementById('musicAccMeta').textContent = path ? path.split(/[\\/]/).pop() : 'Off';
       if (!path) { delete currentTimeline.audio; return; }
-      currentTimeline.audio = { path, start_sec: 0.0, volume: parseFloat(document.getElementById('globalMusicVol').value) || 0.35, fade_out_sec: 1.0, duck_under_video_audio: true };
+      currentTimeline.audio = { path, start_sec: 0.0, volume: parseFloat(document.getElementById('globalMusicVol').value) || 0.20, fade_out_sec: 1.0, duck_under_video_audio: true };
     }
     function onMusicVolChange(v) {
       if (currentTimeline.audio) currentTimeline.audio.volume = parseFloat(v) || 0.35;

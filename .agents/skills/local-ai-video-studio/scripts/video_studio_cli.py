@@ -37,6 +37,8 @@ from transitions_and_fx import (
     apply_color_grade,
     apply_color_adjust,
     has_active_color_adjust,
+    detect_face_center_norm,
+    apply_zoom_moments,
     build_title_overlay_plate,
     composite_title_on_frame,
     expand_clip_subtitle_cues,
@@ -165,7 +167,7 @@ def cmd_transcribe(args):
     using faster-whisper (INT8) with word-level timestamps, generating Instagram Reel cues and .srt files."""
     in_path = os.path.abspath(args.input)
     lang = getattr(args, "language", "ro") or "ro"
-    model_size = getattr(args, "model", "small") or "small"
+    model_size = getattr(args, "model", "large-v3-turbo") or "large-v3-turbo"
     style = getattr(args, "style", "instagram_clean") or "instagram_clean"
 
     if in_path.lower().endswith(".json"):
@@ -311,6 +313,7 @@ class FFmpegFramePipe:
                 "-qp_i", str(crf),
                 "-qp_p", str(crf),
                 "-pix_fmt", "yuv420p",
+                "-color_range", "tv",
                 "-color_primaries", "bt709",
                 "-color_trc", "bt709",
                 "-colorspace", "bt709",
@@ -322,12 +325,16 @@ class FFmpegFramePipe:
                 "-c:v", "libx264",
                 "-preset", preset,
                 "-crf", str(crf),
+                "-maxrate", "18M",
+                "-bufsize", "36M",
                 "-profile:v", "high",
-                "-level", "4.2",
+                "-level", "4.1",
                 "-pix_fmt", "yuv420p",
+                "-color_range", "tv",
                 "-color_primaries", "bt709",
                 "-color_trc", "bt709",
                 "-colorspace", "bt709",
+                "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
                 "-movflags", "+faststart",
                 output_path,
             ]
@@ -862,6 +869,7 @@ def cmd_render(args):
     global_sub_font = tl.get("subtitle_font", None)
     global_sub_color = tl.get("subtitle_color", None)
     global_sub_size = tl.get("subtitle_size", None)
+    zoom_moments = tl.get("zoom_moments", []) or []
     auto_subs_ro = bool(tl.get("auto_subtitles_ro", False))
     loudnorm = bool(tl.get("loudnorm", True))
 
@@ -1003,13 +1011,19 @@ def cmd_render(args):
         pipe = FFmpegFramePipe(video_target_path, target_w, target_h, target_fps, crf=crf, preset=preset, encoder=encoder)
         last_pct_emitted = -1
         abs_frame_idx = 0
+        detected_face_xy = None
 
         def _write_frame(frm):
-            nonlocal last_pct_emitted, abs_frame_idx
+            nonlocal last_pct_emitted, abs_frame_idx, detected_face_xy
             in_win = (not is_slice) or (win_start_frame <= abs_frame_idx < win_end_frame)
             if in_win:
+                t_now = abs_frame_idx / float(target_fps)
+                if zoom_moments:
+                    if detected_face_xy is None:
+                        fallback_xy = first_meta.get("auto_focus_xy") or (0.5, 0.38)
+                        detected_face_xy = detect_face_center_norm(frm, fallback_xy=fallback_xy)
+                    frm = apply_zoom_moments(frm, t_now, zoom_moments, default_focus_xy=detected_face_xy)
                 if subtitle_cues:
-                    t_now = abs_frame_idx / float(target_fps)
                     frm = composite_subtitle_on_frame(
                         frm,
                         t_now,
@@ -1605,8 +1619,8 @@ def build_parser():
     p_tr = sub.add_parser("transcribe", help="Transcribe Romanian speech from video or Timeline JSON into subtitles & .srt")
     p_tr.add_argument("--input", "-i", required=True, help="Input video file (.mov/.mp4) or Timeline JSON (.json)")
     p_tr.add_argument("--language", "-l", default="ro", help="Language code ('ro', 'en', 'auto')")
-    p_tr.add_argument("--model", "-m", default="small", choices=["tiny", "base", "small", "medium", "large-v3-turbo"], help="Whisper model size")
-    p_tr.add_argument("--style", "-s", default="instagram_clean", choices=SUBTITLE_STYLES, help="Subtitle visual style")
+    p_tr.add_argument("--model", "-m", default="large-v3-turbo", choices=["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"], help="Whisper model size")
+    p_tr.add_argument("--style", "-s", default="clean_minimal", choices=SUBTITLE_STYLES, help="Subtitle visual style")
     p_tr.add_argument("--output", "-o", default=None, help="Optional output JSON path")
     p_tr.add_argument("--srt", default=None, help="Optional output .srt path")
     p_tr.set_defaults(func=cmd_transcribe)

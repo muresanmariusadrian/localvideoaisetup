@@ -528,7 +528,7 @@ def parse_srt_file(srt_path):
     return cues
 
 
-def _get_whisper_model(model_size="small"):
+def _get_whisper_model(model_size="large-v3-turbo"):
     global _WHISPER_MODELS
     if model_size not in _WHISPER_MODELS:
         os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -544,10 +544,19 @@ def _get_whisper_model(model_size="small"):
     return _WHISPER_MODELS[model_size]
 
 
+def _join_ro_words(word_objs):
+    """Joins Whisper word tokens cleanly, fixing Romanian hyphenated contractions like 'N -am' -> 'N-am'."""
+    txt = " ".join(x["word"] for x in word_objs)
+    txt = re.sub(r"\s+-", "-", txt)
+    txt = re.sub(r"-\s+", "-", txt)
+    txt = re.sub(r"\s+([,.;:!?])", r"\1", txt)
+    return txt.strip()
+
+
 def transcribe_media_ro(
     media_path,
     language="ro",
-    model_size="small",
+    model_size="large-v3-turbo",
     max_words_per_cue=6,
     max_chars_per_cue=38,
     start_offset_sec=0.0,
@@ -586,11 +595,14 @@ def transcribe_media_ro(
             return {"language": language, "cues": [], "full_text": "", "note": "Audio clip too short"}
 
         model = _get_whisper_model(model_size=model_size)
+        ro_prompt = "Transcriere exactă în limba română, cu diacritice corecte: ă, â, î, ș, ț." if language == "ro" else None
         segments, info = model.transcribe(
             audio_np,
             language=language if language != "auto" else None,
+            initial_prompt=ro_prompt,
             beam_size=5,
             vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 350, "threshold": 0.35},
             word_timestamps=True,
         )
 
@@ -629,7 +641,7 @@ def transcribe_media_ro(
                     cues.append({
                         "start_sec": buf_words[0]["start_sec"],
                         "end_sec": max(buf_words[-1]["end_sec"], round(buf_words[0]["start_sec"] + 0.65, 3)),
-                        "text": " ".join(x["word"] for x in buf_words),
+                        "text": _join_ro_words(buf_words),
                         "words": buf_words,
                     })
                     buf_words = []
@@ -642,7 +654,7 @@ def transcribe_media_ro(
                 cues.append({
                     "start_sec": buf_words[0]["start_sec"],
                     "end_sec": max(buf_words[-1]["end_sec"], round(buf_words[0]["start_sec"] + 0.65, 3)),
-                    "text": " ".join(x["word"] for x in buf_words),
+                    "text": _join_ro_words(buf_words),
                     "words": buf_words,
                 })
 
