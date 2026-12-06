@@ -69,11 +69,10 @@ Whenever the Sony a6700 is plugged into the laptop via USB-C, Windows automatica
 Always keep studio files organized in these folders inside `D:\VideoAIEditingLocal`:
 
 - `D:\VideoAIEditingLocal\tools\` — Local automation scripts (`sony_auto_ingest.ps1`, `register_sony_ingest_task.ps1`).
-- `D:\VideoAIEditingLocal\studio_ui\` — Local Dark-Mode Web Studio UI (`server.py` on `http://127.0.0.1:8765`, `index.html`, `google_photos.py`).
-- `D:\VideoAIEditingLocal\inputs\` — Staging/default folder for raw phone/camera clips (you may also read directly from `D:\SonyCamera\{DD_MM_YYYY}\Video\` or any path provided by the user).
-- `D:\VideoAIEditingLocal\projects\` — Store all declarative timeline `.json` files and `inspect` metadata JSON files here.
-- `D:\VideoAIEditingLocal\exports\` — Store rendered `.mp4` videos, `*_validation.json` reports, `*_cover.jpg` Instagram covers, and `*_validation_contact_sheet.jpg` visual inspection grids here (final approved videos can also be copied/exported to `D:\SonyCamera\EditateVideo\`).
-- `D:\VideoAIEditingLocal\models\` — Local cache for ONNX segmentation/depth masks and inpainted background plates.
+- `D:\VideoAIEditingLocal\studio_ui\` — Local Dark-Mode Web Studio UI (`server.py` on `http://127.0.0.1:8765`, `index.html`).
+- `D:\VideoAIEditingLocal\exports\` — Temporary QC scratch folder only (validation reports, contact sheets, and `--preview` / `--around` test slices). Final edited videos always export directly to **`D:\SonyCamera\EditateVideo\`**.
+- `D:\VideoAIEditingLocal\projects\` — Working timeline `.json` files (ephemeral/scratch).
+- `D:\VideoAIEditingLocal\models\` — Local cache for Whisper & ONNX models.
 - `D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\` — Dedicated studio skill:
   - `SKILL.md` — Skill instructions
   - `scripts\video_studio_cli.py` — Main CLI entry point
@@ -132,9 +131,9 @@ Create a declarative `.json` timeline file (see `.agents/skills/local-ai-video-s
 - **Fast Iteration**: Use `--preview` (50% res on AMD GPU `h264_amf`) or `--around <sec> --window 2.5` for instant 2.5s spot-checks.
 
 ```powershell
-C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py render --timeline "D:\VideoAIEditingLocal\projects\<name>.json" --output "D:\SonyCamera\EditateVideo\<name>.mp4" --cover
+C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py render --timeline "D:\VideoAIEditingLocal\projects\<name>.json"
 ```
-This automatically runs post-render quality validation and outputs the `.mp4` plus validation report, visual contact sheet (`*_validation_contact_sheet.jpg`), and optional cover (`*_cover.jpg`). Keep `D:\SonyCamera\EditateVideo\` clean with final approved `.mp4` exports.
+By default, `--output` automatically exports directly to **`D:\SonyCamera\EditateVideo\<name>.mp4`** while keeping validation reports and contact sheets (`*_validation_contact_sheet.jpg`) in `D:\VideoAIEditingLocal\exports\` so `D:\SonyCamera\EditateVideo\` stays 100% clean with only final `.mp4` videos.
 
 ### Step 4 — Visual Validation & Self-Correction Loop (MANDATORY)
 1. Read the `validation` JSON output and confirm `"passed": true` and `"black_frames_count": 0`.
@@ -150,5 +149,5 @@ This automatically runs post-render quality validation and outputs the `.mp4` pl
 ## 7. GitHub Repository & Maintenance
 
 - **Remote**: `https://github.com/muresanmariusadrian/localvideoaisetup` (branch `main`, local `http.sslBackend = openssl`).
-- **Strictly Ignored (`.gitignore`)**: `credentials/`, `inputs/`, `exports/`, `models/`, `projects/`, media binaries, and `__pycache__/`. Never commit personal media or OAuth secrets.
+- **Strictly Ignored (`.gitignore`)**: `inputs/`, `exports/`, `models/`, `projects/`, media binaries, and `__pycache__/`. Never commit personal media.
 - **Sync Policy**: Whenever studio scripts, UI (`studio_ui/`), ingest tools (`tools/`), or skill docs (`.agents/skills/local-ai-video-studio/`) are updated and validated, commit cleanly and push to `origin main`.

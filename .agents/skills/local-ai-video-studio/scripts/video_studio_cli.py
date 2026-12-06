@@ -281,6 +281,9 @@ def resolve_video_encoder(requested_encoder="h264_amf"):
     return resolved
 
 
+DEFAULT_EXPORT_DIR = r"D:\SonyCamera\EditateVideo"
+QC_SCRATCH_DIR = r"D:\VideoAIEditingLocal\exports"
+
 EXPORT_QUALITY_PROFILES = {
     "master_max": {
         "label": "Master Max Quality (Proiector & Universal — x264 CRF 15, slow, max 80M, AAC 320k)",
@@ -888,6 +891,10 @@ def cmd_render(args):
     with open(args.timeline, "r", encoding="utf-8") as f:
         tl = json.load(f)
 
+    if not getattr(args, "output", None):
+        stem = os.path.splitext(os.path.basename(args.timeline))[0] or "export"
+        args.output = os.path.join(DEFAULT_EXPORT_DIR, f"{stem}.mp4")
+
     clips = tl.get("clips", [])
     if not clips:
         raise ValueError("Timeline JSON must contain a non-empty 'clips' list.")
@@ -1271,7 +1278,13 @@ def cmd_render(args):
     avg_cpu_pct = round(min(100.0, (t_render_cpu / max(t_render_wall * logical_cores, 1e-6)) * 100.0), 1)
 
     _emit_progress("validate", 94, "Running quality check & generating contact sheet...")
-    val_json_path = os.path.splitext(args.output)[0] + "_validation.json"
+    out_abs = os.path.abspath(args.output)
+    out_stem = os.path.splitext(os.path.basename(out_abs))[0]
+    if os.path.normcase(os.path.dirname(out_abs)) == os.path.normcase(os.path.abspath(DEFAULT_EXPORT_DIR)):
+        os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
+        val_json_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}_validation.json")
+    else:
+        val_json_path = os.path.splitext(args.output)[0] + "_validation.json"
     validation_report = run_validation(args.output, timeline_cfg=tl, output_json_path=val_json_path)
     ort_info = get_ort_session_info()
     _emit_progress("done", 100, "Render complete!")
@@ -1764,7 +1777,7 @@ def build_parser():
     # render
     p_ren = sub.add_parser("render", help="Render a full timeline JSON project (or fast slice via --around) with auto-validation")
     p_ren.add_argument("--timeline", "-t", required=True, help="Path to timeline JSON file")
-    p_ren.add_argument("--output", "-o", required=True, help="Path to output .mp4 file")
+    p_ren.add_argument("--output", "-o", default=None, help="Output .mp4 path (defaults to D:\\SonyCamera\\EditateVideo\\<timeline_name>.mp4)")
     p_ren.add_argument("--preview", action="store_true", help="Fast proxy preview render (50% resolution, max 30fps)")
     p_ren.add_argument("--cover", action="store_true", help="Also export an Instagram cover thumbnail (_cover.jpg)")
     p_ren.add_argument("--around", type=float, default=None, help="Fast slice render centered at timestamp in seconds (e.g. --around 8.0)")

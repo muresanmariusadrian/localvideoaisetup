@@ -27,7 +27,6 @@ from video_studio_cli import (
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 if UI_DIR not in sys.path:
     sys.path.insert(0, UI_DIR)
-import google_photos
 
 INPUTS_DIR = os.path.join(ROOT_DIR, "inputs")
 MUSIC_DIR = os.path.join(INPUTS_DIR, "music")
@@ -137,27 +136,6 @@ def get_cached_media_list():
         updated = updated or chg
         items.append(info)
 
-    if updated:
-        _save_meta_cache(cache)
-    return items
-
-
-def get_temp_media_list(project_name=None):
-    cache = _load_meta_cache()
-    updated = False
-    items = []
-    for tf in google_photos.list_temp_files(project_name=project_name):
-        fpath = tf["path"]
-        ext = os.path.splitext(fpath)[1].lower()
-        if ext not in PHOTO_EXTS and ext not in VIDEO_EXTS:
-            continue
-        if not os.path.exists(fpath):
-            continue
-        info, chg = _inspect_cached_file(fpath, cache)
-        updated = updated or chg
-        info["is_temp"] = True
-        info["temp_project"] = tf.get("project", "")
-        items.append(info)
     if updated:
         _save_meta_cache(cache)
     return items
@@ -316,7 +294,6 @@ async def handle_state(request):
         "sony_media": get_sony_camera_media(),
         "sony_export_dir": SONY_EXPORTS_DIR.replace("\\", "/"),
         "inputs": get_cached_media_list(),
-        "temp_media": get_temp_media_list(),
         "music_files": get_music_list(),
         "projects": list_projects(),
         "exports": list_exports(),
@@ -339,11 +316,7 @@ async def handle_ingest_downloads(request):
             body = await request.json()
         except Exception:
             body = {}
-    project_name = str((body or {}).get("project", "")).strip() or "default"
-    target_mode = str((body or {}).get("target", "temp")).strip().lower()
-    dest_dir = google_photos.get_project_temp_dir(project_name) if target_mode == "temp" else INPUTS_DIR
-
-    res = await asyncio.to_thread(ingest_from_downloads, inputs_dir=dest_dir)
+    res = await asyncio.to_thread(ingest_from_downloads, inputs_dir=INPUTS_DIR)
     cache = _load_meta_cache()
     updated = False
     imported_items = []
@@ -351,19 +324,16 @@ async def handle_ingest_downloads(request):
         if os.path.exists(fp):
             info, chg = _inspect_cached_file(fp, cache)
             updated = updated or chg
-            info["is_temp"] = (target_mode == "temp")
             imported_items.append(info)
     if updated:
         _save_meta_cache(cache)
 
     return web.json_response({
         "status": "ok",
-        "target": target_mode,
         "ingest": res,
         "report": res,
         "imported_items": imported_items,
         "inputs": get_cached_media_list(),
-        "temp_media": get_temp_media_list(),
     })
 
 
@@ -463,7 +433,6 @@ def _build_llm_context_payload(name, fpath, tl, playhead_sec=None):
         "clips": clip_map,
         "transitions": trans_map,
         "subtitles": tl.get("subtitles", []),
-        "temp_media": get_temp_media_list(project_name=name),
         "available_effects": PHOTO_EFFECTS,
         "available_transitions": TRANSITION_TYPES,
         "available_subtitle_styles": SUBTITLE_STYLES,
@@ -707,183 +676,6 @@ async def handle_project_watch(request):
     })
 
 
-async def handle_gphotos_status(request):
-    return web.json_response(google_photos.get_status())
-
-
-async def handle_gphotos_client_secrets(request):
-    body = await request.json()
-    raw = body.get("client_secrets")
-    from_dl = body.get("from_downloads_path")
-    if not raw and from_dl:
-        dl_root = os.path.abspath(os.path.join(os.path.expanduser("~"), "Downloads"))
-        cand = os.path.abspath(str(from_dl))
-        if not cand.startswith(dl_root + os.sep) or not os.path.isfile(cand):
-            return web.json_response({"status": "error", "message": "Cale invalidă în Downloads."}, status=400)
-        with open(cand, "r", encoding="utf-8") as f:
-            raw = f.read()
-    if not raw:
-        return web.json_response({"status": "error", "message": "Lipsește JSON-ul client_secrets."}, status=400)
-    try:
-        path = google_photos.save_client_secrets(raw)
-        return web.json_response({"status": "ok", "path": path.replace("\\", "/"), **google_photos.get_status()})
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=400)
-
-
-async def handle_gphotos_oauth_start(request):
-    try:
-        scheme = request.scheme or "http"
-        host = request.host or "127.0.0.1:8765"
-        if host.startswith("0.0.0.0"):
-            host = host.replace("0.0.0.0", "127.0.0.1", 1)
-        redirect_uri = f"{scheme}://{host}/api/google_photos/oauth/callback"
-        auth_url, state = google_photos.start_oauth_flow(redirect_uri)
-        return web.json_response({"status": "ok", "auth_url": auth_url, "state": state, "redirect_uri": redirect_uri})
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=400)
-
-
-async def handle_gphotos_oauth_callback(request):
-    err = request.query.get("error")
-    if err:
-        return web.Response(
-            text=f"<html><body style='font-family:Segoe UI,sans-serif;padding:32px;background:#F5F2EB;color:#231F1D'><h2>Conectare anulată</h2><p>{err}</p></body></html>",
-            content_type="text/html",
-            status=400,
-        )
-    code = request.query.get("code", "")
-    state = request.query.get("state", "")
-    try:
-        await asyncio.to_thread(google_photos.complete_oauth_callback, code, state)
-        return web.Response(
-            text=(
-                "<html><body style='font-family:Georgia,serif;padding:40px;background:#F5F2EB;color:#231F1D;text-align:center'>"
-                "<h2>✅ Google Photos conectat cu succes!</h2>"
-                "<p style='font-family:Segoe UI,sans-serif;color:#5C4033'>Poți închide această fereastră și reveni în Editorial Video Studio.</p>"
-                "<script>if(window.opener){try{window.opener.postMessage({type:'gphotos_connected'},'*');}catch(e){}} setTimeout(()=>window.close(),1200);</script>"
-                "</body></html>"
-            ),
-            content_type="text/html",
-        )
-    except Exception as exc:
-        return web.Response(
-            text=f"<html><body style='font-family:Segoe UI,sans-serif;padding:32px;background:#F5F2EB;color:#231F1D'><h2>Eroare conectare Google Photos</h2><pre>{exc}</pre></body></html>",
-            content_type="text/html",
-            status=500,
-        )
-
-
-async def handle_gphotos_picker_start(request):
-    try:
-        data = await asyncio.to_thread(google_photos.create_picker_session)
-        return web.json_response({"status": "ok", **data})
-    except PermissionError as exc:
-        return web.json_response({"status": "auth_required", "message": str(exc)}, status=401)
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=400)
-
-
-async def handle_gphotos_picker_poll(request):
-    session_id = request.query.get("session_id", "").strip()
-    project_name = os.path.splitext(os.path.basename(request.query.get("project", "default")))[0] or "default"
-    if not session_id:
-        return web.json_response({"status": "error", "message": "session_id lipsă"}, status=400)
-    try:
-        sess = await asyncio.to_thread(google_photos.get_picker_session, session_id)
-        if not sess.get("mediaItemsSet"):
-            return web.json_response({"status": "waiting", "media_items_set": False})
-        items = await asyncio.to_thread(google_photos.import_picker_session_items, session_id, project_name)
-        enriched = []
-        for it in items:
-            meta = await asyncio.to_thread(inspect_media, it["path"], detect_focus=True)
-            it["media_type"] = meta.get("media_type", it["type"])
-            it["duration_sec"] = meta.get("duration_sec", 2.4)
-            it["auto_focus_xy"] = meta.get("auto_focus_xy", "auto")
-            it["aspect_ratio"] = meta.get("aspect_ratio", 1.0)
-            enriched.append(it)
-        return web.json_response({
-            "status": "ready",
-            "media_items_set": True,
-            "items": enriched,
-            "temp_files_count": len(google_photos.list_temp_files()),
-        })
-    except PermissionError as exc:
-        return web.json_response({"status": "auth_required", "message": str(exc)}, status=401)
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=400)
-
-
-async def handle_gphotos_upload_back(request):
-    body = await request.json()
-    export_name = str(body.get("export_name", "")).strip()
-    project_name = os.path.splitext(os.path.basename(str(body.get("project", "")).strip()))[0]
-    include_cover = bool(body.get("include_cover", True))
-    cleanup_temp = bool(body.get("cleanup_temp", True))
-    album_title = str(body.get("album_title", "Editorial Studio Exports")).strip() or "Editorial Studio Exports"
-    description = str(body.get("description", "Montaj creat local în Editorial Video Studio")).strip()
-
-    mp4_path = None
-    if export_name:
-        base_fname = os.path.basename(export_name)
-        for cand_dir in (SONY_EXPORTS_DIR, EXPORTS_DIR):
-            cand = os.path.join(cand_dir, base_fname)
-            if os.path.exists(cand):
-                mp4_path = cand
-                break
-    if not mp4_path or not os.path.exists(mp4_path):
-        return web.json_response({"status": "error", "message": "Fișierul exportat nu a fost găsit."}, status=404)
-
-    try:
-        up_video = await asyncio.to_thread(
-            google_photos.upload_media_to_google_photos,
-            mp4_path,
-            description=description,
-            album_title=album_title,
-        )
-        uploaded = [up_video]
-        if include_cover:
-            stem = os.path.splitext(os.path.basename(mp4_path))[0]
-            cov_path = os.path.join(os.path.dirname(mp4_path), f"{stem}_cover.jpg")
-            if os.path.exists(cov_path):
-                up_cov = await asyncio.to_thread(
-                    google_photos.upload_media_to_google_photos,
-                    cov_path,
-                    description=f"Cover • {description}",
-                    album_title=album_title,
-                )
-                uploaded.append(up_cov)
-
-        cleanup_res = {"removed_count": 0}
-        if cleanup_temp:
-            cleanup_res = google_photos.cleanup_temp_files(project_name or None)
-
-        return web.json_response({
-            "status": "ok",
-            "uploaded": uploaded,
-            "album_title": album_title,
-            "cleanup": cleanup_res,
-            "temp_files_count": len(google_photos.list_temp_files()),
-            "temp_media": get_temp_media_list(),
-        })
-    except PermissionError as exc:
-        return web.json_response({"status": "auth_required", "message": str(exc)}, status=401)
-    except Exception as exc:
-        return web.json_response({"status": "error", "message": str(exc)}, status=400)
-
-
-async def handle_gphotos_cleanup_temp(request):
-    body = await request.json() if request.can_read_body else {}
-    proj = os.path.splitext(os.path.basename(str((body or {}).get("project", "")).strip()))[0] or None
-    res = google_photos.cleanup_temp_files(proj)
-    return web.json_response({
-        "status": "ok",
-        **res,
-        "temp_files_count": len(google_photos.list_temp_files()),
-        "temp_media": get_temp_media_list(),
-    })
-
-
 async def handle_save_project(request):
     body = await request.json()
     name = str(body.get("name", "studio_project")).strip()
@@ -944,9 +736,7 @@ async def handle_delete_project(request):
 
 
 async def handle_upload(request):
-    target_mode = request.query.get("target", "temp").strip().lower()
-    project_name = request.query.get("project", "default").strip() or "default"
-    media_dest_dir = google_photos.get_project_temp_dir(project_name) if target_mode == "temp" else INPUTS_DIR
+    media_dest_dir = INPUTS_DIR
 
     reader = await request.multipart()
     uploaded_media = []
@@ -982,19 +772,16 @@ async def handle_upload(request):
     for fp in uploaded_media:
         info, chg = _inspect_cached_file(fp, cache)
         updated = updated or chg
-        info["is_temp"] = (target_mode == "temp")
         uploaded_items.append(info)
     if updated:
         _save_meta_cache(cache)
 
     return web.json_response({
         "status": "ok",
-        "target": target_mode,
         "uploaded_media": uploaded_media,
         "uploaded_items": uploaded_items,
         "uploaded_music": uploaded_music,
         "inputs": get_cached_media_list(),
-        "temp_media": get_temp_media_list(),
         "music_files": get_music_list(),
     })
 
@@ -1304,14 +1091,6 @@ def create_app():
     app.router.add_post("/api/inspect_window", handle_inspect_window)
     app.router.add_post("/api/export/cover", handle_generate_cover)
     app.router.add_get("/api/render/status", handle_render_status)
-    app.router.add_get("/api/google_photos/status", handle_gphotos_status)
-    app.router.add_post("/api/google_photos/client_secrets", handle_gphotos_client_secrets)
-    app.router.add_post("/api/google_photos/oauth/start", handle_gphotos_oauth_start)
-    app.router.add_get("/api/google_photos/oauth/callback", handle_gphotos_oauth_callback)
-    app.router.add_post("/api/google_photos/picker/start", handle_gphotos_picker_start)
-    app.router.add_get("/api/google_photos/picker/poll", handle_gphotos_picker_poll)
-    app.router.add_post("/api/google_photos/upload_back", handle_gphotos_upload_back)
-    app.router.add_post("/api/google_photos/cleanup_temp", handle_gphotos_cleanup_temp)
     app.router.add_static("/sony_exports", SONY_EXPORTS_DIR, show_index=False)
     app.router.add_static("/exports", EXPORTS_DIR, show_index=False)
     app.router.add_static("/thumbs", THUMB_CACHE_DIR, show_index=False)

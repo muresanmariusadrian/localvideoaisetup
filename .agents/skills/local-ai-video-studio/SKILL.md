@@ -32,10 +32,11 @@ Token-lean, AI-first local video editing pipeline on **AMD Ryzen AI 7 350 + Rade
    - Cut unwanted parts by splitting one source into multiple `clips[]` entries with `start_sec` + `duration_sec`.
    - Keep `color_grade: "none"` for pure S-Cinetone; tune `color_adjust` (`brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity`, optional `denoise`, `dehaze`).
    - Adjust subtitles via `subtitle_style`, `subtitle_y_pct` (`12..88`), `subtitle_font`, `subtitle_color`, `subtitle_size`.
-3. **Render Directly to `D:\SonyCamera\EditateVideo\`**
+3. **Render Directly to `D:\SonyCamera\EditateVideo\` (Automatic Default)**
    ```powershell
-   & $py $cli render --timeline "D:\VideoAIEditingLocal\projects\<name>.json" --output "D:\SonyCamera\EditateVideo\<name>.mp4" --cover
+   & $py $cli render --timeline "D:\VideoAIEditingLocal\projects\<name>.json"
    ```
+   - `--output` defaults automatically to `D:\SonyCamera\EditateVideo\<name>.mp4`, while QC contact sheets & validation JSONs are saved cleanly in `D:\VideoAIEditingLocal\exports\`.
    - For fast targeted tweaks without full re-render, use `render --around <sec> --window 2.5 --preview` or `patch-at --at <sec>`.
 4. **Mandatory Visual QC**: Confirm `validation.passed == true` and `black_frames_count == 0`, then inspect `<output>_validation_contact_sheet.jpg` with `read_file` before replying.
 
