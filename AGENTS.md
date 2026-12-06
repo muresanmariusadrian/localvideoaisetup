@@ -36,7 +36,7 @@ You are the AI Director and Video Engineer of a **100% local, code-driven video 
 - **Microphone**: **DJI Mic Mini 2** connected via 3.5mm TRS to the a6700 red Mic input
   - Camera Audio Rec Level: **`3–5`** (keeps Sony preamp noise low); receiver gain set so voice peaks at **`-12 dB` to `-6 dB`**; Wind Noise Reduction `Off` indoors.
 - **Default Indoor Shooting Profiles (PAL / 50Hz region)**:
-  - **Video (Tripod)**: `XAVC S 4K`, **`25p`**, **`140M 4:2:2 10-bit`**, Shutter **`1/50s`** (180° rule + eliminates 50Hz indoor light flicker), **`SteadyShot = Off`** (on tripod), **`S-Cinetone (PP11)`** default (`S-Log3 / PP8` for high-contrast scenes when grading), Manual Kelvin WB, `AF-C` + Human Eye AF, `Auto Power OFF Temp = High`.
+  - **Video (Tripod / Memory Recall Slot `1`)**: `XAVC S 4K`, **`25p`**, **`140M 4:2:2 10-bit`**, Shutter **`1/50s`** (180° rule + eliminates 50Hz indoor light flicker), **`SteadyShot = Off`** (on tripod; use `Active` on Slot `2` handheld, and `50p / 1/100s` on Slot `3` slow-mo), **`S-Cinetone (PP11)`** default (native base **ISO 125**; or Auto ISO `125–1600`), Manual Kelvin WB, `AF-C` + Human Eye AF (`AF Transition Speed = 3–4`, `Subj. Shift Sens. = 2–3`), `Auto Power OFF Temp = High`.
   - **Photos (Handheld)**: Native `3:2` `.ARW` RAW (edited in **RapidRAW**), **`SteadyShot = On`**, Mode `A` (Aperture Priority) with Auto ISO (`100–6400`) and **`ISO Auto Min. SS = 1/125s`** (`1/250s–1/500s` for moving subjects/kids), **`Anti-Flicker Shoot = On`**, `AF-C` + Human Eye AF, composed with `4:5` / `4:3` Aspect Marker for Instagram Feed.
   - **Instagram Video Framing**: Native vertical `9:16` on tripod, or `4K 16:9` shot with `9:16` Aspect Marker (center-cropped cleanly to `1080×1920` with zero quality loss).
 
@@ -69,6 +69,7 @@ Whenever the Sony a6700 is plugged into the laptop via USB-C, Windows automatica
 Always keep studio files organized in these folders inside `D:\VideoAIEditingLocal`:
 
 - `D:\VideoAIEditingLocal\tools\` — Local automation scripts (`sony_auto_ingest.ps1`, `register_sony_ingest_task.ps1`).
+- `D:\VideoAIEditingLocal\studio_ui\` — Local Dark-Mode Web Studio UI (`server.py` on `http://127.0.0.1:8765`, `index.html`, `google_photos.py`).
 - `D:\VideoAIEditingLocal\inputs\` — Staging/default folder for raw phone/camera clips (you may also read directly from `D:\SonyCamera\{DD_MM_YYYY}\Video\` or any path provided by the user).
 - `D:\VideoAIEditingLocal\projects\` — Store all declarative timeline `.json` files and `inspect` metadata JSON files here.
 - `D:\VideoAIEditingLocal\exports\` — Store rendered `.mp4` videos, `*_validation.json` reports, `*_cover.jpg` Instagram covers, and `*_validation_contact_sheet.jpg` visual inspection grids here (final approved videos can also be copied/exported to `D:\SonyCamera\EditateVideo\`).
@@ -126,14 +127,14 @@ Create a declarative `.json` timeline file (see `.agents/skills/local-ai-video-s
   - `"crossfade"` (S-curve smooth dissolve)
 
 ### Step 3 — Render the Video (`render`)
+- **Default Export Quality (`master_max`)**: `libx264` High Level `5.1`, `CRF 15`, `preset slow`, `maxrate 80M`, `yuv420p` Rec.709, `AAC 320k` (projector-grade 4K & universal playback).
+- **On-Demand Instagram Export (`instagram_max`)**: Pass `--quality-profile instagram_max` (or set `"export_quality": "instagram_max"` in JSON) for `CRF 17`, `preset medium`, `maxrate 18M`, Level `4.1`, `AAC 192k`.
+- **Fast Iteration**: Use `--preview` (50% res on AMD GPU `h264_amf`) or `--around <sec> --window 2.5` for instant 2.5s spot-checks.
+
 ```powershell
-C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py render --timeline "D:\VideoAIEditingLocal\projects\<name>.json" --output "D:\VideoAIEditingLocal\exports\<name>.mp4"
+C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py render --timeline "D:\VideoAIEditingLocal\projects\<name>.json" --output "D:\SonyCamera\EditateVideo\<name>.mp4" --cover
 ```
-This automatically runs post-render quality validation and outputs:
-- `D:\VideoAIEditingLocal\exports\<name>.mp4`
-- `D:\VideoAIEditingLocal\exports\<name>_validation.json`
-- `D:\VideoAIEditingLocal\exports\<name>_validation_contact_sheet.jpg`
-- `D:\VideoAIEditingLocal\exports\<name>_cover.jpg` *(when `--cover` or `"export_cover": true` is set)*
+This automatically runs post-render quality validation and outputs the `.mp4` plus validation report, visual contact sheet (`*_validation_contact_sheet.jpg`), and optional cover (`*_cover.jpg`). Keep `D:\SonyCamera\EditateVideo\` clean with final approved `.mp4` exports.
 
 ### Step 4 — Visual Validation & Self-Correction Loop (MANDATORY)
 1. Read the `validation` JSON output and confirm `"passed": true` and `"black_frames_count": 0`.

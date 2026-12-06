@@ -14,7 +14,9 @@ Token-lean, AI-first local video editing pipeline on **AMD Ryzen AI 7 350 + Rade
 - **Camera Inputs**: `D:\SonyCamera\{DD_MM_YYYY}\Video\` (auto-ingested Sony a6700 `4K 25p/50p 4:2:2 10-bit S-Cinetone`)
 - **Final Export Folder (DEFAULT)**: `D:\SonyCamera\EditateVideo\<name>.mp4`
 - **Project JSONs**: `D:\VideoAIEditingLocal\projects\<name>.json`
-- **Default Instagram Spec**: `resolution: "9:16"` (`1080x1920`), `fps: 25`, `encoder: "libx264"`, `crf: 17`, `preset: "medium"` (Rec.709, `+faststart`, `-14 LUFS` AAC 48kHz — visually lossless smart compression). Use `speed: 0.5` on 50fps clips for true optical 2× slow-motion.
+- **Default Export Quality (`master_max`)**: `export_quality: "master_max"` (`libx264`, Level `5.1`, `crf: 15`, `preset: "slow"`, `maxrate: 80M`, `yuv420p` Rec.709, `+faststart`, `AAC 320k` 48kHz `-14 LUFS`) — projector-grade 4K/master quality that is also 100% compatible with Instagram/phones.
+- **On-Demand Instagram Export (`instagram_max`)**: Pass `--quality-profile instagram_max` (or set `export_quality: "instagram_max"`) when specifically requested for smaller IG-tuned files (`libx264`, Level `4.1`, `crf: 17`, `preset: "medium"`, `maxrate: 18M`, `AAC 192k`).
+- **Default Framing & FPS**: `resolution: "9:16"` (`1080x1920`) for Reels or `"4k"` / `"source"` (`3840x2160`) for projector/landscape masters, `fps: 25` (`source` for PAL). Use `speed: 0.5` on 50fps clips for true optical 2× slow-motion.
 - **Default Subtitles**: `subtitle_style: "clean_minimal"` (no background box, soft drop shadow, `bahnschrift` font, `#FAF9F6`, `subtitle_y_pct: 74`, `subtitle_size: 46`). Full Romanian diacritics (`ă, â, î, ș, ț`).
 
 ## Fast 4-Step AI Workflow
@@ -43,7 +45,7 @@ When editing Sony a6700 `4K 25p 4:2:2 10-bit S-Cinetone` footage into cinematic 
 - **Cinema-Only Transitions**: Never use flashy CapCut-style transitions (`light_leak`, `luma_fade`, `glitch_rgb`) or synthetic transition SFX (`enable_transition_sfx: false`). Use **clean hard cuts** between varied focal lengths, a soft `fade-in` (`1.0s`) from black at the start, at most one subtle **Dip-to-Black** (`0.35s` out + `0.35s` in) before the hero closing shot, and a slow `fade-out` (`1.4s`) at the end.
 - **S-Cinetone Studio Cinema Grade (10-bit FFmpeg)**:
   `eq=contrast=1.06:brightness=0.015:saturation=1.05:gamma=1.02,curves=r=0/0.015 0.5/0.51 1/0.99:g=0/0.012 0.5/0.50 1/0.99:b=0/0.018 0.5/0.49 1/0.97,unsharp=3:3:0.35:3:3:0.0,vignette=angle=PI/5:eval=init`
-  Encode with `libx264`, `CRF 16`, `bt709`, `+faststart`.
+  Encode with `libx264`, `CRF 15`, `preset slow`, `bt709`, `+faststart` (`master_max` default).
 - **Audio & Subtitles Policy**:
   - **Never synthesize AI/procedural music or transition SFX.**
   - **When camera speech is present (DJI Mic)**: Keep clean natural voice (`-14 LUFS`) and generate **Romanian subtitles only** (`clean_minimal`).
