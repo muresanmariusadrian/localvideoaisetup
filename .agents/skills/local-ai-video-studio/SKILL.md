@@ -36,3 +36,16 @@ Token-lean, AI-first local video editing pipeline on **AMD Ryzen AI 7 350 + Rade
    ```
    - For fast targeted tweaks without full re-render, use `render --around <sec> --window 2.5 --preview` or `patch-at --at <sec>`.
 4. **Mandatory Visual QC**: Confirm `validation.passed == true` and `black_frames_count == 0`, then inspect `<output>_validation_contact_sheet.jpg` with `read_file` before replying.
+
+## Preferred Studio Cinema Style (User-Approved Default)
+When editing Sony a6700 `4K 25p 4:2:2 10-bit S-Cinetone` footage into cinematic Reels:
+- **Multi-Focal-Length Cuts from 4K (Lossless)**: Avoid same-scale jump cuts on tripod footage. Alternate shot sizes using lossless 4K→1080p crops (`crop` + `scale=1080:1920:flags=lanczos,setsar=1`): **Wide (`1.0×`) → Medium (`1.30–1.35×`) → Wide (`1.04×`) → Close-Up (`1.40×`) → Intimate Hero Portrait**. Cut out all dead air, walk-aways, and unfocused transitions.
+- **Cinema-Only Transitions**: Never use flashy CapCut-style transitions (`light_leak`, `luma_fade`, `glitch_rgb`) or synthetic transition SFX (`enable_transition_sfx: false`). Use **clean hard cuts** between varied focal lengths, a soft `fade-in` (`1.0s`) from black at the start, at most one subtle **Dip-to-Black** (`0.35s` out + `0.35s` in) before the hero closing shot, and a slow `fade-out` (`1.4s`) at the end.
+- **S-Cinetone Studio Cinema Grade (10-bit FFmpeg)**:
+  `eq=contrast=1.06:brightness=0.015:saturation=1.05:gamma=1.02,curves=r=0/0.015 0.5/0.51 1/0.99:g=0/0.012 0.5/0.50 1/0.99:b=0/0.018 0.5/0.49 1/0.97,unsharp=3:3:0.35:3:3:0.0,vignette=angle=PI/5:eval=init`
+  Encode with `libx264`, `CRF 16`, `bt709`, `+faststart`.
+- **Audio & Subtitles Policy**:
+  - **Never synthesize AI/procedural music or transition SFX.**
+  - **When camera speech is present (DJI Mic)**: Keep clean natural voice (`-14 LUFS`) and generate **Romanian subtitles only** (`clean_minimal`).
+  - **When camera audio is silent/missing**: Warn the user, skip subtitles completely (no English placeholder captions), and export a clean silent video ready for real music (e.g., Ludovico Einaudi in Instagram Reels).
+- **Clean `EditateVideo\` Folder**: Write temporary QC contact sheets/reports to `D:\VideoAIEditingLocal\exports\` or scratch — keep `D:\SonyCamera\EditateVideo\` clean with only the final approved `.mp4` exports.
