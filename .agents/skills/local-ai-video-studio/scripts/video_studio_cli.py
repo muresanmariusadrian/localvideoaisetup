@@ -281,11 +281,68 @@ def resolve_video_encoder(requested_encoder="h264_amf"):
     return resolved
 
 
-class FFmpegFramePipe:
-    """Streams raw BGR24 frames directly into FFmpeg stdin using AMD AMF hardware encoding (h264_amf)
-    by default with automatic libx264 fallback."""
+EXPORT_QUALITY_PROFILES = {
+    "master_max": {
+        "label": "Master Max Quality (Proiector & Universal — x264 CRF 15, slow, max 80M, AAC 320k)",
+        "encoder": "libx264",
+        "crf": 15,
+        "preset": "slow",
+        "maxrate": "80M",
+        "bufsize": "160M",
+        "level": "5.1",
+        "audio_bitrate": "320k",
+    },
+    "instagram_max": {
+        "label": "Instagram Max Quality (x264 CRF 17, medium, max 18M, AAC 192k)",
+        "encoder": "libx264",
+        "crf": 17,
+        "preset": "medium",
+        "maxrate": "18M",
+        "bufsize": "36M",
+        "level": "4.1",
+        "audio_bitrate": "192k",
+    },
+}
 
-    def __init__(self, output_path, width, height, fps, crf=16, preset="fast", encoder="h264_amf"):
+
+def resolve_export_quality(timeline_cfg=None, cli_override=None):
+    """Resolves the active export quality profile ('master_max' by default, or 'instagram_max' on demand)."""
+    tl = timeline_cfg or {}
+    raw_name = (cli_override or tl.get("export_quality") or "master_max")
+    name = str(raw_name).strip().lower()
+    if name not in EXPORT_QUALITY_PROFILES:
+        name = "master_max"
+    prof = dict(EXPORT_QUALITY_PROFILES[name])
+    prof["name"] = name
+    # When CLI --quality-profile is explicitly passed, enforce profile values strictly.
+    # Otherwise, allow explicit timeline JSON overrides for crf/preset/encoder if provided.
+    if not cli_override:
+        if "crf" in tl and tl.get("crf") is not None:
+            prof["crf"] = int(tl["crf"])
+        if tl.get("preset"):
+            prof["preset"] = str(tl["preset"])
+        if tl.get("encoder"):
+            prof["encoder"] = str(tl["encoder"])
+    return prof
+
+
+class FFmpegFramePipe:
+    """Streams raw BGR24 frames directly into FFmpeg stdin using libx264 (default Master Max Quality)
+    or AMD AMF hardware encoding when requested."""
+
+    def __init__(
+        self,
+        output_path,
+        width,
+        height,
+        fps,
+        crf=15,
+        preset="slow",
+        encoder="libx264",
+        maxrate="80M",
+        bufsize="160M",
+        level="5.1",
+    ):
         self.output_path = output_path
         self.width = width
         self.height = height
@@ -325,10 +382,10 @@ class FFmpegFramePipe:
                 "-c:v", "libx264",
                 "-preset", preset,
                 "-crf", str(crf),
-                "-maxrate", "18M",
-                "-bufsize", "36M",
+                "-maxrate", str(maxrate),
+                "-bufsize", str(bufsize),
                 "-profile:v", "high",
-                "-level", "4.1",
+                "-level", str(level),
                 "-pix_fmt", "yuv420p",
                 "-color_range", "tv",
                 "-color_primaries", "bt709",
@@ -342,7 +399,8 @@ class FFmpegFramePipe:
 
     def write(self, frame_bgr):
         if frame_bgr.shape[1] != self.width or frame_bgr.shape[0] != self.height:
-            frame_bgr = cv2.resize(frame_bgr, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+            interp = cv2.INTER_AREA if (frame_bgr.shape[1] > self.width or frame_bgr.shape[0] > self.height) else cv2.INTER_LANCZOS4
+            frame_bgr = cv2.resize(frame_bgr, (self.width, self.height), interpolation=interp)
         self.proc.stdin.write(frame_bgr.tobytes())
         self.frame_count += 1
 
@@ -480,9 +538,16 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
     return meta, norm_path, total_v_frames, _video_gen()
 
 
-def mux_master_audio_wav(video_only_path, master_wav_path, final_output_path, total_duration_sec, loudnorm=True):
-    """Muxes a pre-mixed stereo master WAV track into `video_only_path` producing an iPhone & Instagram
-    compliant MP4 (H.264 yuv420p + 48kHz AAC stereo + faststart + optional -14 LUFS loudness normalization)."""
+def mux_master_audio_wav(
+    video_only_path,
+    master_wav_path,
+    final_output_path,
+    total_duration_sec,
+    loudnorm=True,
+    audio_bitrate="320k",
+):
+    """Muxes a pre-mixed stereo master WAV track into `video_only_path` producing a universal
+    MP4 (H.264 yuv420p + 48kHz AAC stereo + faststart + optional -14 LUFS loudness normalization)."""
     if not master_wav_path or not os.path.exists(master_wav_path):
         if video_only_path != final_output_path:
             os.replace(video_only_path, final_output_path)
@@ -505,7 +570,7 @@ def mux_master_audio_wav(video_only_path, master_wav_path, final_output_path, to
         "-c:a", "aac",
         "-ar", "48000",
         "-ac", "2",
-        "-b:a", "192k",
+        "-b:a", str(audio_bitrate),
         "-shortest",
         "-movflags", "+faststart",
         final_output_path,
@@ -850,9 +915,15 @@ def cmd_render(args):
         win_start_frame = int(round(req_start_sec * target_fps))
         win_end_frame = max(win_start_frame + 2, int(round(req_end_sec * target_fps)))
 
-    crf = int(tl.get("crf", 17))
-    preset = tl.get("preset", "medium")
-    requested_enc = tl.get("encoder", "libx264")
+    q_prof = resolve_export_quality(tl, cli_override=getattr(args, "quality_profile", None))
+    export_quality_name = q_prof["name"]
+    crf = int(q_prof["crf"])
+    preset = str(q_prof["preset"])
+    maxrate = str(q_prof["maxrate"])
+    bufsize = str(q_prof["bufsize"])
+    h264_level = str(q_prof["level"])
+    audio_bitrate = str(q_prof["audio_bitrate"])
+    requested_enc = str(q_prof["encoder"])
     if is_preview or is_slice:
         # Previews and quick slices always prefer ultra-fast hardware encoding
         encoder = resolve_video_encoder("h264_amf")
@@ -1008,7 +1079,18 @@ def cmd_render(args):
 
     transition_log = []
     with tempfile.TemporaryDirectory(prefix="vstudio_") as temp_dir:
-        pipe = FFmpegFramePipe(video_target_path, target_w, target_h, target_fps, crf=crf, preset=preset, encoder=encoder)
+        pipe = FFmpegFramePipe(
+            video_target_path,
+            target_w,
+            target_h,
+            target_fps,
+            crf=crf,
+            preset=preset,
+            encoder=encoder,
+            maxrate=maxrate,
+            bufsize=bufsize,
+            level=h264_level,
+        )
         last_pct_emitted = -1
         abs_frame_idx = 0
         detected_face_xy = None
@@ -1154,7 +1236,14 @@ def cmd_render(args):
                     ], check=True, capture_output=True)
                 else:
                     master_wav_path = raw_master_wav
-                mux_master_audio_wav(video_target_path, master_wav_path, args.output, total_dur, loudnorm=loudnorm)
+                mux_master_audio_wav(
+                    video_target_path,
+                    master_wav_path,
+                    args.output,
+                    total_dur,
+                    loudnorm=loudnorm,
+                    audio_bitrate=audio_bitrate,
+                )
                 if os.path.exists(video_target_path) and video_target_path != args.output:
                     os.remove(video_target_path)
             else:
@@ -1192,6 +1281,11 @@ def cmd_render(args):
         "output_video": os.path.abspath(args.output),
         "exported_srt": os.path.abspath(srt_export_path) if srt_export_path else None,
         "exported_cover": os.path.abspath(cover_path) if cover_path else None,
+        "export_quality": export_quality_name,
+        "crf": crf,
+        "preset": preset,
+        "maxrate": maxrate,
+        "audio_bitrate": audio_bitrate,
         "preview_mode": bool(getattr(args, "preview", False)),
         "slice": {
             "around_sec": round(around_sec, 3),
@@ -1350,11 +1444,15 @@ def cmd_create_reel(args):
             clip_entry["transition_to_next"] = {"type": t_name, "duration_sec": 0.45}
         clips.append(clip_entry)
 
+    q_name = getattr(args, "quality_profile", None) or "master_max"
+    q_prof = resolve_export_quality({"export_quality": q_name})
     timeline = {
         "resolution": res,
         "fps": fps,
-        "crf": 16,
-        "encoder": "h264_amf",
+        "export_quality": q_prof["name"],
+        "crf": q_prof["crf"],
+        "preset": q_prof["preset"],
+        "encoder": q_prof["encoder"],
         "color_grade": grade,
         "subtitle_style": sub_style,
         "subtitle_position": "bottom",
@@ -1389,6 +1487,7 @@ def cmd_create_reel(args):
             output=args.render,
             preview=bool(getattr(args, "preview", False)),
             cover=True,
+            quality_profile=q_prof["name"],
         )
         cmd_render(render_ns)
     else:
@@ -1670,6 +1769,12 @@ def build_parser():
     p_ren.add_argument("--cover", action="store_true", help="Also export an Instagram cover thumbnail (_cover.jpg)")
     p_ren.add_argument("--around", type=float, default=None, help="Fast slice render centered at timestamp in seconds (e.g. --around 8.0)")
     p_ren.add_argument("--window", type=float, default=2.5, help="Total slice window duration in seconds when --around is set (default 2.5)")
+    p_ren.add_argument(
+        "--quality-profile",
+        default=None,
+        choices=list(EXPORT_QUALITY_PROFILES.keys()),
+        help="Override export quality profile: 'master_max' (default, CRF 15 slow max 80M AAC 320k) or 'instagram_max' (CRF 17 medium max 18M AAC 192k)",
+    )
     p_ren.set_defaults(func=cmd_render)
 
     # create-reel
@@ -1689,6 +1794,12 @@ def build_parser():
     p_cr.add_argument("--fit-mode", default=None, choices=["smart_crop", "blur_pad", "editorial_card", "contain"], help="Override fit mode")
     p_cr.add_argument("--title", default=None, help="Optional opening title hook overlay on first clip")
     p_cr.add_argument("--subtitle", default=None, help="Optional opening subtitle badge on first clip")
+    p_cr.add_argument(
+        "--quality-profile",
+        default="master_max",
+        choices=list(EXPORT_QUALITY_PROFILES.keys()),
+        help="Export quality profile: 'master_max' (default) or 'instagram_max'",
+    )
     p_cr.set_defaults(func=cmd_create_reel)
 
     # validate

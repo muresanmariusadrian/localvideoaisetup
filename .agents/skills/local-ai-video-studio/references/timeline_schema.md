@@ -7,8 +7,9 @@ Consumed by `video_studio_cli.py render --timeline <file.json> --output "D:\Sony
 |---|---|---|---|
 | `resolution` | string | `"9:16"` | `"9:16"` (1080×1920), `"9:16_4k"`, `"4:5"`, `"1:1"`, `"16:9"`, `"4k"`, `"source"` |
 | `fps` | int/str | `25` | `25` (cinematic PAL), `50`, `60`, `"source"` |
-| `encoder` | string | `"libx264"` | `"libx264"` (CRF 17 smart full quality) or `"h264_amf"` (fast AMD GPU) |
-| `crf` / `preset` | int/str | `17` / `"medium"` | `17` = visually lossless smart compression; `15` + `"slow"` = ultra lossless |
+| `export_quality` | string | `"master_max"` | `"master_max"` (default: x264 CRF 15, `slow`, max 80M, Level 5.1, AAC 320k — projector & universal) or `"instagram_max"` (on demand: x264 CRF 17, `medium`, max 18M, Level 4.1, AAC 192k) |
+| `encoder` | string | `"libx264"` | `"libx264"` (default) or `"h264_amf"` (fast AMD GPU preview) |
+| `crf` / `preset` | int/str | `15` / `"slow"` | Inherited from `export_quality` (`15`/`"slow"` for `master_max`; `17`/`"medium"` for `instagram_max`) |
 | `color_grade` | string | `"none"` | Keep `"none"` for pure S-Cinetone (or preset name) |
 | `color_adjust` | object | `{}` | `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); optional `denoise`, `dehaze` (`0..100`) |
 | `subtitle_style` | string | `"clean_minimal"` | `"clean_minimal"` (no box, soft shadow), `"instagram_clean"`, `"reel_karaoke"`, `"cinema_yellow"` |
@@ -40,9 +41,10 @@ Consumed by `video_studio_cli.py render --timeline <file.json> --output "D:\Sony
 {
   "resolution": "9:16",
   "fps": 25,
+  "export_quality": "master_max",
   "encoder": "libx264",
-  "crf": 17,
-  "preset": "medium",
+  "crf": 15,
+  "preset": "slow",
   "color_grade": "none",
   "color_adjust": { "brightness": 18, "contrast": 14, "shadows": 28, "highlights": -8, "clarity": 14 },
   "subtitle_style": "clean_minimal",

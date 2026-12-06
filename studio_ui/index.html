@@ -654,13 +654,12 @@
       <div id="secExport" style="display:none; flex-direction:column; gap:12px;">
         <div class="panel">
           <h3 class="panel-title">Export → <code>D:\SonyCamera\EditateVideo\</code></h3>
-          <div class="panel-sub">Full-quality Instagram-ready H.264 Rec.709 + AAC 48kHz (-14 LUFS) with <code>faststart</code>.</div>
-          <div class="field" style="max-width:420px;">
+          <div class="panel-sub">Default: <strong>Master Max Quality</strong> (H.264 Rec.709 CRF 15, slow, până la 80 Mbps, AAC 320k — ideal proiector &amp; universal) + opțiune dedicată <strong>Instagram Export</strong>.</div>
+          <div class="field" style="max-width:480px;">
             <label>Export Quality</label>
             <select id="globalExportQualitySelect" onchange="onExportQualityChange(this.value)">
-              <option value="smart_x264">Full Quality — Smart Compression (x264 CRF 17)</option>
-              <option value="ultra_x264">Ultra Lossless (x264 CRF 15)</option>
-              <option value="fast_amf">Fast GPU Hardware (AMD AMF)</option>
+              <option value="master_max">Master Max Quality (Default — Proiector &amp; Universal, x264 CRF 15, slow, 80M, AAC 320k)</option>
+              <option value="instagram_max">Instagram Export (La cerere — x264 CRF 17, medium, 18M, AAC 192k)</option>
             </select>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -685,8 +684,9 @@
     let currentTimeline = {
       resolution: "9:16",
       fps: 25,
-      crf: 17,
-      preset: "medium",
+      export_quality: "master_max",
+      crf: 15,
+      preset: "slow",
       encoder: "libx264",
       color_grade: "none",
       color_adjust: {},
@@ -803,9 +803,15 @@
       if ([...fmtSel.options].some(o => o.value === fmtKey)) fmtSel.value = fmtKey;
 
       const qSel = document.getElementById('globalExportQualitySelect');
-      if ((currentTimeline.encoder || 'libx264') === 'h264_amf') qSel.value = 'fast_amf';
-      else if (Number(currentTimeline.crf || 17) <= 15) qSel.value = 'ultra_x264';
-      else qSel.value = 'smart_x264';
+      if (currentTimeline.export_quality === 'instagram_max') {
+        qSel.value = 'instagram_max';
+      } else {
+        qSel.value = 'master_max';
+        currentTimeline.export_quality = 'master_max';
+        currentTimeline.encoder = 'libx264';
+        currentTimeline.crf = 15;
+        currentTimeline.preset = 'slow';
+      }
 
       const subStyleSel = document.getElementById('globalSubtitleStyleSelect');
       const stVal = currentTimeline.subtitle_style || 'clean_minimal';
@@ -859,10 +865,19 @@
     }
 
     function onExportQualityChange(mode) {
-      if (mode === 'ultra_x264') { currentTimeline.encoder = 'libx264'; currentTimeline.crf = 15; currentTimeline.preset = 'slow'; }
-      else if (mode === 'fast_amf') { currentTimeline.encoder = 'h264_amf'; currentTimeline.crf = 16; currentTimeline.preset = 'fast'; }
-      else { currentTimeline.encoder = 'libx264'; currentTimeline.crf = 17; currentTimeline.preset = 'medium'; }
-      showToast('Export quality updated');
+      if (mode === 'instagram_max') {
+        currentTimeline.export_quality = 'instagram_max';
+        currentTimeline.encoder = 'libx264';
+        currentTimeline.crf = 17;
+        currentTimeline.preset = 'medium';
+        showToast('Export: Instagram Max Quality (CRF 17, 18M, AAC 192k)');
+      } else {
+        currentTimeline.export_quality = 'master_max';
+        currentTimeline.encoder = 'libx264';
+        currentTimeline.crf = 15;
+        currentTimeline.preset = 'slow';
+        showToast('Export: Master Max Quality (CRF 15, slow, 80M, AAC 320k)');
+      }
     }
 
     /* SONY CAMERA MEDIA */

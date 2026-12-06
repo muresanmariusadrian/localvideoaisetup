@@ -17,7 +17,12 @@ if SCRIPTS_DIR not in sys.path:
 from media_ingest import PHOTO_EXTS, VIDEO_EXTS, AUDIO_EXTS, inspect_media, load_photo_bgr, ingest_from_downloads
 from transitions_and_fx import COLOR_GRADE_PRESETS, TITLE_STYLES, SUBTITLE_STYLES, init_amd_xdna2_npu
 from audio_engine import snap_clips_to_beats
-from video_studio_cli import compute_timeline_spans, patch_timeline_at, export_instagram_cover
+from video_studio_cli import (
+    EXPORT_QUALITY_PROFILES,
+    compute_timeline_spans,
+    patch_timeline_at,
+    export_instagram_cover,
+)
 
 UI_DIR = os.path.dirname(os.path.abspath(__file__))
 if UI_DIR not in sys.path:
@@ -306,6 +311,7 @@ async def handle_state(request):
             "subtitle_styles": SUBTITLE_STYLES,
             "fit_modes": ["smart_crop", "blur_pad", "contain"],
             "resolutions": ["9:16", "4:5", "1:1", "9:16_4k", "16:9", "4k", "source"],
+            "export_quality_profiles": EXPORT_QUALITY_PROFILES,
         },
         "sony_media": get_sony_camera_media(),
         "sony_export_dir": SONY_EXPORTS_DIR.replace("\\", "/"),
@@ -908,8 +914,9 @@ async def handle_new_project(request):
     timeline = {
         "resolution": resolution,
         "fps": fps,
-        "crf": 17,
-        "preset": "medium",
+        "export_quality": "master_max",
+        "crf": 15,
+        "preset": "slow",
         "encoder": "libx264",
         "color_grade": "none",
         "subtitle_style": "instagram_clean",
@@ -1111,6 +1118,9 @@ async def handle_render(request):
     out_mp4 = os.path.join(out_dir, f"{out_stem}.mp4")
 
     cmd = [sys.executable, CLI_SCRIPT, "render", "--timeline", proj_path, "--output", out_mp4]
+    quality_profile = body.get("export_quality") or body.get("quality_profile")
+    if quality_profile in EXPORT_QUALITY_PROFILES:
+        cmd += ["--quality-profile", str(quality_profile)]
     if is_slice:
         cmd += ["--around", str(float(around_sec)), "--window", str(float(window_sec or 2.5))]
     else:
