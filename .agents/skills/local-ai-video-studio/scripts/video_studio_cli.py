@@ -39,6 +39,8 @@ from transitions_and_fx import (
     has_active_color_adjust,
     detect_face_center_norm,
     apply_zoom_moments,
+    apply_eased_zoom_frame,
+    build_speed_ramp_mapping,
     build_title_overlay_plate,
     composite_title_on_frame,
     expand_clip_subtitle_cues,
@@ -494,11 +496,19 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
     if duration_sec is not None:
         duration_sec = float(duration_sec)
     speed_factor = float(clip_cfg.get("speed", 1.0))
+    speed_ramp_cfg = clip_cfg.get("speed_ramp", None)
+    crop_scale = float(clip_cfg.get("crop_scale", 1.0) or 1.0)
+    eased_zoom_cfg = clip_cfg.get("eased_zoom", None)
     video_effect = clip_cfg.get("effect", "none")
     mtime = int(os.path.getmtime(path))
 
+    # When speed_ramp is enabled, decode at native source FPS (e.g. 50fps) with speed=1.0 so every real frame is preserved
+    native_fps = max(int(round(float(meta.get("fps") or target_fps))), int(target_fps))
+    norm_fps = native_fps if speed_ramp_cfg else target_fps
+    norm_speed = 1.0 if speed_ramp_cfg else speed_factor
+
     norm_name = hashlib.md5(
-        f"{os.path.abspath(path)}_{mtime}_{start_sec}_{duration_sec}_{speed_factor}_{target_w}x{target_h}_{target_fps}_{fit_mode}_{focus_xy}_v2".encode()
+        f"{os.path.abspath(path)}_{mtime}_{start_sec}_{duration_sec}_{norm_speed}_{target_w}x{target_h}_{norm_fps}_{fit_mode}_{focus_xy}_v2".encode()
     ).hexdigest()[:14]
     norm_path = os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
     normalize_video_clip(
@@ -506,36 +516,99 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
         norm_path,
         target_w=target_w,
         target_h=target_h,
-        target_fps=target_fps,
+        target_fps=norm_fps,
         start_sec=start_sec,
         duration_sec=duration_sec,
-        speed_factor=speed_factor,
+        speed_factor=norm_speed,
         fit_mode=fit_mode,
         focus_xy=focus_xy,
         encoder=encoder,
     )
     cap_probe = cv2.VideoCapture(norm_path)
-    total_v_frames = max(int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
+    src_v_frames = max(int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
     cap_probe.release()
+
+    ramp_mapping = build_speed_ramp_mapping(src_v_frames, norm_fps, target_fps, speed_ramp_cfg) if speed_ramp_cfg else None
+    total_v_frames = len(ramp_mapping) if ramp_mapping is not None else src_v_frames
+    clip_focus_xy = focus_xy if (isinstance(focus_xy, (list, tuple)) and len(focus_xy) == 2) else (meta.get("auto_focus_xy") or (0.5, 0.42))
+
+    def _post_process_frame(frame, out_idx, title_plate):
+        if crop_scale > 1.002 or eased_zoom_cfg:
+            frame = apply_eased_zoom_frame(
+                frame,
+                out_idx,
+                total_v_frames,
+                eased_zoom_cfg,
+                crop_scale=crop_scale,
+                default_focus_xy=clip_focus_xy,
+            )
+        if video_effect and video_effect not in ("none", "static", "parallax_push"):
+            frame = apply_video_frame_motion(frame, out_idx, total_v_frames, effect=video_effect)
+        if color_grade:
+            frame = apply_color_grade(frame, color_grade)
+        if use_color_adjust:
+            frame = apply_color_adjust(frame, color_adjust)
+        if title_plate is not None:
+            frame = composite_title_on_frame(frame, title_plate, out_idx, total_v_frames)
+        return frame
 
     def _video_gen():
         cap = cv2.VideoCapture(norm_path)
         title_plate = build_title_overlay_plate(target_w, target_h, title_overlay) if title_overlay else None
-        idx = 0
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            if video_effect and video_effect not in ("none", "static", "parallax_push"):
-                frame = apply_video_frame_motion(frame, idx, total_v_frames, effect=video_effect)
-            if color_grade:
-                frame = apply_color_grade(frame, color_grade)
-            if use_color_adjust:
-                frame = apply_color_adjust(frame, color_adjust)
-            if title_plate is not None:
-                frame = composite_title_on_frame(frame, title_plate, idx, total_v_frames)
-            yield frame
-            idx += 1
+        if ramp_mapping is None:
+            idx = 0
+            while True:
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                yield _post_process_frame(frame, idx, title_plate)
+                idx += 1
+        else:
+            # Streaming speed-ramp sampler with tiny sliding buffer (sub-frame blend + 180-deg burst motion blur)
+            buf = {}
+            decoded_up_to = -1
+            eof = False
+
+            def _get_src(f_i):
+                nonlocal decoded_up_to, eof
+                f_i = max(0, min(int(f_i), src_v_frames - 1))
+                while decoded_up_to < f_i and not eof:
+                    ok, fr = cap.read()
+                    if not ok:
+                        eof = True
+                        break
+                    decoded_up_to += 1
+                    buf[decoded_up_to] = fr
+                if f_i in buf:
+                    return buf[f_i]
+                return buf.get(decoded_up_to)
+
+            for out_idx, (src_pos, inst_spd) in enumerate(ramp_mapping):
+                i0 = int(np.floor(src_pos))
+                frac = float(src_pos - i0)
+                f0 = _get_src(i0)
+                if f0 is None:
+                    break
+                if inst_spd >= 1.6:
+                    # 180-deg cinema motion blur across adjacent frames during fast speed-ramp burst
+                    f_prev = _get_src(max(0, i0 - 1))
+                    f_next = _get_src(min(src_v_frames - 1, i0 + 1))
+                    if f_prev is not None and f_next is not None:
+                        mid = cv2.addWeighted(f_prev, 0.5, f_next, 0.5, 0)
+                        frame = cv2.addWeighted(f0, 0.55, mid, 0.45, 0)
+                    else:
+                        frame = f0
+                elif frac > 0.05:
+                    f1 = _get_src(min(src_v_frames - 1, i0 + 1))
+                    frame = cv2.addWeighted(f0, 1.0 - frac, f1, frac, 0) if f1 is not None else f0
+                else:
+                    frame = f0
+                # Evict frames well behind the sliding window
+                min_keep = max(0, i0 - 3)
+                for k in list(buf.keys()):
+                    if k < min_keep:
+                        del buf[k]
+                yield _post_process_frame(frame, out_idx, title_plate)
         cap.release()
 
     return meta, norm_path, total_v_frames, _video_gen()
@@ -1065,7 +1138,8 @@ def cmd_render(args):
         fade_in_sec = round(overlap_in / float(target_fps), 3)
         fade_out_sec = round(overlap_out / float(target_fps), 3)
 
-        if overlaps_win and norm_path and meta.get("has_audio") and not clip_cfg.get("mute", False):
+        is_muted_clip = bool(clip_cfg.get("mute", bool(clip_cfg.get("speed_ramp"))))
+        if overlaps_win and norm_path and meta.get("has_audio") and not is_muted_clip:
             clip_audio_segments.append({
                 "clip_index": idx,
                 "norm_path": norm_path,

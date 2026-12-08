@@ -1178,9 +1178,32 @@ def detect_face_center_norm(frame_bgr, fallback_xy=(0.5, 0.38)):
     return (float(fallback_xy[0]), float(fallback_xy[1]))
 
 
+def _warp_subpixel_zoom(frame_bgr, scale, focus_xy=(0.5, 0.42), blur_strength=0.0):
+    """Sub-pixel floating-point Lanczos4 zoom centered on `focus_xy` with optional 180-deg radial motion blur."""
+    if scale <= 1.001 and blur_strength <= 0.002:
+        return frame_bgr
+    h, w = frame_bgr.shape[:2]
+    fx = float(np.clip(float(focus_xy[0]), 0.10, 0.90))
+    fy = float(np.clip(float(focus_xy[1]), 0.10, 0.90))
+    cx = fx * w
+    cy = fy * h
+    # Keep crop strictly inside frame bounds so zero black edges ever appear
+    tx = (1.0 - scale) * cx
+    ty = (1.0 - scale) * cy
+    min_tx = w * (1.0 - scale)
+    min_ty = h * (1.0 - scale)
+    tx = float(np.clip(tx, min_tx, 0.0))
+    ty = float(np.clip(ty, min_ty, 0.0))
+    M = np.array([[scale, 0.0, tx], [0.0, scale, ty]], dtype=np.float32)
+    zoomed = cv2.warpAffine(frame_bgr, M, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT_101)
+    if blur_strength > 0.003:
+        zoomed = radial_blur(zoomed, strength=float(min(blur_strength, 0.075)), steps=5)
+    return zoomed
+
+
 def apply_zoom_moments(frame_bgr, t_sec, zoom_moments, default_focus_xy=(0.5, 0.38)):
-    """Applies timed emphasis zoom-ins (e.g. 1.3x punch-in on the speaker's face) at timestamp `t_sec`.
-    Supports mode='smooth' (0.28s ease-in/out) or mode='cut' (instant punch-in)."""
+    """Applies MKBHD-style smooth eased zoom-ins (or instant punch-ins) at timestamp `t_sec`.
+    Uses sub-pixel Lanczos4 warping + velocity-driven 180-deg radial motion blur during ramps."""
     if not zoom_moments:
         return frame_bgr
 
@@ -1194,21 +1217,29 @@ def apply_zoom_moments(frame_bgr, t_sec, zoom_moments, default_focus_xy=(0.5, 0.
     if active is None:
         return frame_bgr
 
-    target_scale = float(np.clip(float(active.get("scale", 1.3)), 1.0, 2.2))
+    target_scale = float(np.clip(float(active.get("scale", 1.25)), 1.0, 2.2))
     if target_scale <= 1.005:
         return frame_bgr
 
     mode = str(active.get("mode", "smooth")).lower().strip()
+    use_mb = bool(active.get("motion_blur", True))
     s0 = float(active["start_sec"])
     s1 = float(active["end_sec"])
+    vel = 0.0
     if mode == "cut":
         cur_scale = target_scale
     else:
-        ramp = min(0.28, (s1 - s0) * 0.30)
+        req_ramp = float(active.get("ramp_sec", 0.42))
+        ramp = min(req_ramp, (s1 - s0) * 0.45)
         if ramp > 1e-3 and (t_sec - s0) < ramp:
-            p = smootherstep((t_sec - s0) / ramp)
+            u = (t_sec - s0) / ramp
+            p = smootherstep(u)
+            # Derivative of smootherstep: 30 * u^2 * (1 - u)^2 (peaks at 1.875 at u=0.5)
+            vel = (30.0 * (u ** 2) * ((1.0 - u) ** 2)) * (target_scale - 1.0) / max(ramp, 0.15)
         elif ramp > 1e-3 and (s1 - t_sec) < ramp:
-            p = smootherstep((s1 - t_sec) / ramp)
+            u = (s1 - t_sec) / ramp
+            p = smootherstep(u)
+            vel = (30.0 * (u ** 2) * ((1.0 - u) ** 2)) * (target_scale - 1.0) / max(ramp, 0.15)
         else:
             p = 1.0
         cur_scale = 1.0 + (target_scale - 1.0) * p
@@ -1217,19 +1248,128 @@ def apply_zoom_moments(frame_bgr, t_sec, zoom_moments, default_focus_xy=(0.5, 0.
         return frame_bgr
 
     fxy = active.get("focus_xy") or default_focus_xy
-    fx = float(np.clip(float(fxy[0]), 0.10, 0.90))
-    fy = float(np.clip(float(fxy[1]), 0.10, 0.90))
+    blur_str = (vel * 0.035) if (use_mb and mode != "cut") else 0.0
+    return _warp_subpixel_zoom(frame_bgr, cur_scale, focus_xy=fxy, blur_strength=blur_str)
 
-    h, w = frame_bgr.shape[:2]
-    crop_w = max(int(round(w / cur_scale)), 64)
-    crop_h = max(int(round(h / cur_scale)), 64)
-    cx = int(round(fx * w))
-    cy = int(round(fy * h))
-    x0 = int(np.clip(cx - crop_w // 2, 0, max(w - crop_w, 0)))
-    y0 = int(np.clip(cy - crop_h // 2, 0, max(h - crop_h, 0)))
 
-    cropped = frame_bgr[y0 : y0 + crop_h, x0 : x0 + crop_w]
-    return cv2.resize(cropped, (w, h), interpolation=cv2.INTER_LANCZOS4)
+def apply_eased_zoom_frame(frame_bgr, frame_idx, total_frames, eased_zoom_cfg, crop_scale=1.0, default_focus_xy=(0.5, 0.42)):
+    """Applies per-clip multi-focal-length `crop_scale` and/or MKBHD-style `eased_zoom` with 180-deg motion blur."""
+    base_scale = float(np.clip(float(crop_scale or 1.0), 1.0, 2.2))
+    if not eased_zoom_cfg:
+        if base_scale <= 1.002:
+            return frame_bgr
+        return _warp_subpixel_zoom(frame_bgr, base_scale, focus_xy=default_focus_xy, blur_strength=0.0)
+
+    if isinstance(eased_zoom_cfg, str):
+        preset = eased_zoom_cfg.strip().lower()
+        if preset == "push_in":
+            cfg = {"from_scale": base_scale, "to_scale": base_scale * 1.15, "ease": "in_out", "motion_blur": True}
+        elif preset == "pull_out":
+            cfg = {"from_scale": base_scale * 1.15, "to_scale": base_scale, "ease": "in_out", "motion_blur": True}
+        elif preset == "snap_in":
+            cfg = {"from_scale": base_scale, "to_scale": base_scale * 1.22, "ease": "snap_in", "ramp_pct": 0.28, "motion_blur": True}
+        else:
+            return _warp_subpixel_zoom(frame_bgr, base_scale, focus_xy=default_focus_xy, blur_strength=0.0)
+    elif isinstance(eased_zoom_cfg, dict):
+        cfg = eased_zoom_cfg
+    else:
+        return _warp_subpixel_zoom(frame_bgr, base_scale, focus_xy=default_focus_xy, blur_strength=0.0)
+
+    s_from = float(np.clip(float(cfg.get("from_scale", base_scale)), 1.0, 2.2))
+    s_to = float(np.clip(float(cfg.get("to_scale", base_scale * 1.15)), 1.0, 2.2))
+    ease_mode = str(cfg.get("ease", "in_out")).lower().strip()
+    use_mb = bool(cfg.get("motion_blur", True))
+    fxy = cfg.get("focus_xy") or default_focus_xy
+
+    u = frame_idx / float(max(total_frames - 1, 1))
+    vel = 0.0
+    if ease_mode == "snap_in":
+        ramp_pct = float(np.clip(float(cfg.get("ramp_pct", 0.28)), 0.08, 0.9))
+        if u < ramp_pct:
+            ur = u / ramp_pct
+            p = smootherstep(ur)
+            vel = (30.0 * (ur ** 2) * ((1.0 - ur) ** 2)) * abs(s_to - s_from) / max(ramp_pct, 0.1)
+        else:
+            p = 1.0
+    else:
+        p = smootherstep(u)
+        vel = (30.0 * (u ** 2) * ((1.0 - u) ** 2)) * abs(s_to - s_from)
+
+    cur_scale = s_from + (s_to - s_from) * p
+    blur_str = (vel * 0.025) if use_mb else 0.0
+    return _warp_subpixel_zoom(frame_bgr, cur_scale, focus_xy=fxy, blur_strength=blur_str)
+
+
+def build_speed_ramp_mapping(src_frames, src_fps, target_fps, speed_ramp_cfg):
+    """Computes a smooth list of (src_frame_float, inst_speed) pairs mapping output frames
+    at `target_fps` onto native `src_frames` at `src_fps` using a smootherstep speed curve."""
+    if src_frames < 2:
+        return [(0.0, 1.0)]
+    src_fps = max(float(src_fps or 25.0), 1.0)
+    target_fps = max(float(target_fps or 25.0), 1.0)
+    slow_floor = 0.5 if src_fps >= 45.0 else 0.75
+
+    if isinstance(speed_ramp_cfg, str):
+        p = speed_ramp_cfg.strip().lower()
+        if p == "snap_in":
+            knots = [
+                (0.0, 2.5),
+                (0.32, 2.5),
+                (0.55, slow_floor),
+                (1.0, slow_floor),
+            ]
+        elif p == "snap_out":
+            knots = [
+                (0.0, slow_floor),
+                (0.50, slow_floor),
+                (0.75, 2.6),
+                (1.0, 2.6),
+            ]
+        else:  # "ramp_mid"
+            knots = [
+                (0.0, 1.0),
+                (0.22, 1.0),
+                (0.42, 2.6),
+                (0.62, 2.6),
+                (0.80, slow_floor),
+                (1.0, slow_floor),
+            ]
+    elif isinstance(speed_ramp_cfg, list) and len(speed_ramp_cfg) >= 2:
+        knots = sorted(
+            [(float(np.clip(k.get("at_pct", 0.0), 0.0, 1.0)), float(np.clip(k.get("speed", 1.0), 0.25, 6.0))) for k in speed_ramp_cfg],
+            key=lambda x: x[0],
+        )
+        if knots[0][0] > 0.0:
+            knots.insert(0, (0.0, knots[0][1]))
+        if knots[-1][0] < 1.0:
+            knots.append((1.0, knots[-1][1]))
+    else:
+        return [(i * (src_fps / target_fps), 1.0) for i in range(max(int(round(src_frames * target_fps / src_fps)), 1))]
+
+    def _speed_at(u):
+        for i in range(len(knots) - 1):
+            u0, v0 = knots[i]
+            u1, v1 = knots[i + 1]
+            if u <= u1 or i == len(knots) - 2:
+                span = max(u1 - u0, 1e-6)
+                t = smootherstep(float(np.clip((u - u0) / span, 0.0, 1.0)))
+                return v0 + (v1 - v0) * t
+        return knots[-1][1]
+
+    # Integrate source frame progression at output frame ticks (1 / target_fps)
+    mapping = []
+    src_pos = 0.0
+    max_src = float(src_frames - 1)
+    dt_ratio = src_fps / target_fps
+    max_out_frames = int(src_frames * 5)
+    while src_pos <= max_src and len(mapping) < max_out_frames:
+        u = src_pos / max(max_src, 1.0)
+        spd = _speed_at(u)
+        mapping.append((src_pos, spd))
+        src_pos += spd * dt_ratio
+    if not mapping:
+        mapping.append((0.0, 1.0))
+    return mapping
 
 
 def composite_subtitle_on_frame(
@@ -1531,14 +1671,14 @@ def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade
         fB = frames_head_b[i]
 
         if t == "dip_to_black":
-            # 0.0..0.44: smooth fade out to black; 0.44..0.56: brief cinema breath; 0.56..1.0: smooth fade in
-            if p < 0.44:
-                gain = 1.0 - smootherstep(p / 0.44)
+            # Crisp 1-frame cinema dip through black (symmetric S-curve, zero sluggish pause)
+            if p < 0.5 - (0.5 / float(n + 1)):
+                gain = 1.0 - smootherstep(p / 0.5)
                 out.append(cv2.convertScaleAbs(fA, alpha=float(gain), beta=0))
-            elif p <= 0.56:
+            elif p <= 0.5 + (0.5 / float(n + 1)):
                 out.append(np.zeros_like(fA))
             else:
-                gain = smootherstep((p - 0.56) / 0.44)
+                gain = smootherstep((p - 0.5) / 0.5)
                 out.append(cv2.convertScaleAbs(fB, alpha=float(gain), beta=0))
 
         elif t == "luma_fade":

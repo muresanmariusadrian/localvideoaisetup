@@ -31,6 +31,9 @@ Consumed by `video_studio_cli.py render --timeline <file.json> --output "D:\Sony
 | `start_sec` | float | `0.0` | Trim in-point (seconds in source) |
 | `duration_sec` | float | full | Trimmed source duration (seconds) |
 | `speed` | float | `1.0` | `0.5` on 50fps clip → true optical 25fps slow-motion |
+| `speed_ramp` | str/array | *(none)* | Smooth S-curve speed ramp (`"snap_in"`, `"snap_out"`, `"ramp_mid"`, or `[{"at_pct":0.0,"speed":1.0},{"at_pct":0.5,"speed":2.5},{"at_pct":0.8,"speed":0.5}]`) with 180° burst motion blur |
+| `crop_scale` | float | `1.0` | Lossless 4K focal-length framing (`1.0` Wide, `1.28` Medium, `1.40` Close-Up) for multi-camera Hard Cuts |
+| `eased_zoom` | str/obj | *(none)* | MKBHD-style smooth sub-pixel eased zoom + 180° motion blur: `"push_in"`, `"pull_out"`, `"snap_in"`, or `{"from_scale":1.0,"to_scale":1.18,"ease":"in_out","motion_blur":true}` |
 | `volume` / `mute` | float/bool | `1.0` / `false` | Clip audio gain (`0.0..1.5`) |
 | `fit_mode` | string | `"smart_crop"` | `"smart_crop"`, `"blur_pad"`, `"contain"` |
 | `focus_xy` | `[x,y]`/`"auto"` | `"auto"` | Normalized focal center |
