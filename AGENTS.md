@@ -116,14 +116,14 @@ Create a declarative `.json` timeline file (see `.agents/skills/local-ai-video-s
   - `"smart_crop"` — Fills the target canvas centered on `"focus_xy"` (default `[0.5, 0.42]` to protect portrait heads; ideal for cropping Sony `4K 16:9` talking-head footage into `9:16` Reels).
   - `"blur_pad"` — Preserves the entire uncropped image/video over a soft frosted-glass blurred background.
   - `"contain"` — Clean black letterbox/pillarbox.
-- **Professional Transitions (`"transition_to_next"`)**:
-  - `"whip_pan_right"`, `"whip_pan_left"`, `"whip_pan_up"`, `"whip_pan_down"` (Directional Whip Pan with motion blur)
-  - `"zoom_blur"` / `"cross_zoom"` (CapCut/Premiere radial Cross-Zoom)
-  - `"light_leak"` / `"flash_glow"` (Warm golden cinematic film burn flare)
-  - `"luma_fade"` (Smooth luminance threshold dissolve)
-  - `"glitch_rgb"` (Chromatic aberration + slice displacement)
-  - `"aligned_optical_flow"` (Subject-aligned dense DIS Optical Flow morph)
-  - `"crossfade"` (S-curve smooth dissolve)
+- **Pro Cinema Transitions (`"transition_to_next"`)** *(Curated Set — zero flashy/childish presets)*:
+  - *(omit or `"none"`)* — **Hard Cut** (Default for ~85% of pro cuts; pair with varied 4K focal-length crops)
+  - `"dip_to_black"` — Smooth S-curve fade through black (chapter breaks / right before hero closing shot, `0.55–0.70s`)
+  - `"crossfade"` — Smooth S-curve film dissolve (slow-motion / emotional continuity, `0.50–0.85s`)
+  - `"luma_fade"` — Organic highlight-first luminance dissolve (`0.50–0.85s`)
+  - `"focus_rack"` — Optical prime-lens defocus-to-refocus pull with subtle lens breathing (`0.45–0.55s`)
+  - `"whip_pan_right"` / `"whip_pan_left"` — Motivated directional motion-blur pan for fast B-roll motion only (`0.25–0.35s`)
+  - Plus optional top-level `"fade_in_sec"` / `"fade_out_sec"` for clean cinema open/close fades.
 
 ### Step 3 — Render the Video (`render`)
 - **Default Export Quality (`master_max`)**: `libx264` High Level `5.1`, `CRF 15`, `preset slow`, `maxrate 80M`, `yuv420p` Rec.709, `AAC 320k` (projector-grade 4K & universal playback).
@@ -140,8 +140,7 @@ By default, `--output` automatically exports directly to **`D:\SonyCamera\Editat
 2. **Visually inspect `D:\VideoAIEditingLocal\exports\<name>_validation_contact_sheet.jpg`** using your image-viewing tool (`read_file` / `view_file`).
 3. **If any visual defect is visible on the contact sheet**:
    - *Head/subject cropped too tightly*: Change `"fit_mode"` to `"blur_pad"` or adjust `"focus_xy": [0.5, 0.30]` on that clip.
-   - *Ghosting on `aligned_optical_flow` between two very different scenes*: Change `"transition_to_next.type"` to `"whip_pan_right"`, `"zoom_blur"`, or `"light_leak"`.
-   - *Abrupt transition*: Increase `"duration_sec"` to `0.5`–`0.65`.
+   - *Abrupt cut between mismatched scenes*: Use `"dip_to_black"`, `"luma_fade"`, or `"crossfade"` (`0.50–0.70s`).
    - Re-run `render` and verify the updated contact sheet before presenting the final `.mp4` to the user.
 
 ---

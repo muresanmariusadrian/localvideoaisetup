@@ -705,11 +705,12 @@
 
     const COLOR_KEYS = ['brightness', 'contrast', 'saturation', 'highlights', 'shadows', 'clarity', 'denoise', 'dehaze'];
     const TRANSITIONS = [
-      ['none', 'Hard Cut'],
+      ['none', 'Hard Cut (Default)'],
+      ['dip_to_black', 'Dip to Black'],
       ['crossfade', 'Crossfade'],
       ['luma_fade', 'Luma Fade'],
-      ['light_leak', 'Light Leak'],
-      ['whip_pan_right', 'Whip Pan']
+      ['focus_rack', 'Focus Rack (Lens)'],
+      ['whip_pan_right', 'Whip Pan (Motion)']
     ];
 
     function escapeHtml(s) {
@@ -1051,8 +1052,12 @@
       renderStoryboard();
     }
     function updateTransition(idx, type) {
-      if (type === 'none') delete currentTimeline.clips[idx].transition_to_next;
-      else currentTimeline.clips[idx].transition_to_next = { type, duration_sec: 0.4 };
+      if (type === 'none') {
+        delete currentTimeline.clips[idx].transition_to_next;
+      } else {
+        const dur = type === 'dip_to_black' ? 0.6 : (type.startsWith('whip_pan') ? 0.3 : 0.55);
+        currentTimeline.clips[idx].transition_to_next = { type, duration_sec: dur };
+      }
       renderStoryboard();
     }
     function moveClip(idx, dir) {

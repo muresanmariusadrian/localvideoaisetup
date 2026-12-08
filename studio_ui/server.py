@@ -15,7 +15,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from media_ingest import PHOTO_EXTS, VIDEO_EXTS, AUDIO_EXTS, inspect_media, load_photo_bgr, ingest_from_downloads
-from transitions_and_fx import COLOR_GRADE_PRESETS, TITLE_STYLES, SUBTITLE_STYLES, init_amd_xdna2_npu
+from transitions_and_fx import COLOR_GRADE_PRESETS, TITLE_STYLES, SUBTITLE_STYLES, PRO_TRANSITION_TYPES, init_amd_xdna2_npu
 from audio_engine import snap_clips_to_beats
 from video_studio_cli import (
     EXPORT_QUALITY_PROFILES,
@@ -60,28 +60,7 @@ PHOTO_EFFECTS = [
     "static",
 ]
 
-TRANSITION_TYPES = [
-    "subject_mask_wipe",
-    "whip_pan_right",
-    "whip_pan_left",
-    "whip_pan_up",
-    "whip_pan_down",
-    "zoom_blur",
-    "zoom_out",
-    "spin_cw",
-    "spin_ccw",
-    "flash_white",
-    "shake_impact",
-    "film_roll_up",
-    "film_roll_down",
-    "split_slide",
-    "focus_rack",
-    "light_leak",
-    "luma_fade",
-    "glitch_rgb",
-    "aligned_optical_flow",
-    "crossfade",
-]
+TRANSITION_TYPES = list(PRO_TRANSITION_TYPES)
 
 
 def _load_meta_cache():
@@ -474,9 +453,9 @@ def _apply_editorial_preset_dict(tl, preset_name):
         tl["fps"] = 60
 
     soft_trans = [
-        {"type": "luma_fade", "duration_sec": 0.50},
-        {"type": "crossfade", "duration_sec": 0.50},
-        {"type": "light_leak", "duration_sec": 0.55},
+        {"type": "crossfade", "duration_sec": 0.55},
+        {"type": "luma_fade", "duration_sec": 0.55},
+        {"type": "dip_to_black", "duration_sec": 0.60},
     ]
     is_4x5 = str(tl.get("resolution", "")).startswith("4:5")
     clips = tl.get("clips") or []
@@ -711,9 +690,9 @@ async def handle_new_project(request):
         "preset": "slow",
         "encoder": "libx264",
         "color_grade": "none",
-        "subtitle_style": "instagram_clean",
+        "subtitle_style": "clean_minimal",
         "subtitle_position": "bottom",
-        "enable_transition_sfx": True,
+        "enable_transition_sfx": False,
         "sfx_volume": 0.36,
         "loudnorm": True,
         "export_cover": True,

@@ -19,6 +19,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> --output "D:\Sony
 | `subtitle_size` | int | `46` | Font size in px at 1080p (`28..72`) |
 | `subtitles` | array | `[]` | `[{"start_sec": 0.8, "end_sec": 2.0, "text": "Îmi faci poză?"}]` (optional per-cue `y_pct`, `font`, `color`, `size`, `style`) |
 | `zoom_moments` | array | `[]` | Timed face emphasis punch-ins: `[{"start_sec": 2.9, "end_sec": 4.2, "scale": 1.3, "mode": "smooth"|"cut"}]` (auto-centers on detected face) |
+| `fade_in_sec` / `fade_out_sec` | float | `0.0` | Optional smooth S-curve cinema fade-in from black at start and fade-out to black at end (e.g., `0.8` / `1.2`) |
 | `loudnorm` | bool | `true` | Normalizes master stereo audio to `-14 LUFS` / `-1.5 dBTP` |
 | `audio` | object | `null` | Optional music: `{"path": "...", "volume": 0.35, "duck_under_video_audio": true}` |
 | `clips` | array | *(required)* | Ordered video/photo segments |
@@ -33,7 +34,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> --output "D:\Sony
 | `volume` / `mute` | float/bool | `1.0` / `false` | Clip audio gain (`0.0..1.5`) |
 | `fit_mode` | string | `"smart_crop"` | `"smart_crop"`, `"blur_pad"`, `"contain"` |
 | `focus_xy` | `[x,y]`/`"auto"` | `"auto"` | Normalized focal center |
-| `transition_to_next` | object | *(omit = hard cut)* | `{"type": "crossfade"|"luma_fade"|"light_leak"|"whip_pan_right", "duration_sec": 0.4}` |
+| `transition_to_next` | object | *(omit = hard cut)* | Pro Cinema Set only: omit or `"none"` (Hard Cut), `"dip_to_black"` (`0.6s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"focus_rack"` (`0.50s`), or motivated `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
 | `color_adjust` | object | *(inherits global)* | Optional per-clip tone override |
 
 ## Minimal Example (Sony a6700 9:16 25fps + Slow-Mo + Romanian Subtitles)

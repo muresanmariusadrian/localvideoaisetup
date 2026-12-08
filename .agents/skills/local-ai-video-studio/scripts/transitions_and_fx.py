@@ -48,6 +48,16 @@ SUBTITLE_STYLES = [
     "minimal_outline",
 ]
 
+PRO_TRANSITION_TYPES = [
+    "none",
+    "dip_to_black",
+    "crossfade",
+    "luma_fade",
+    "focus_rack",
+    "whip_pan_right",
+    "whip_pan_left",
+]
+
 _SUBTITLE_PLATE_CACHE = {}
 
 
@@ -1493,98 +1503,26 @@ def radial_blur(img, strength=0.08, steps=7):
     return (acc // steps).astype(np.uint8)
 
 
-def render_transition_frames(frames_tail_a, frames_head_b, trans_type="whip_pan_right"):
-    """Generates `n` transition frames blending the tail of Clip A into the head of Clip B
-    with continuous S-curve motion and zero hard cuts."""
+def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade"):
+    """Generates `n` cinema-grade transition frames blending the tail of Clip A into the head of Clip B.
+
+    Supported pro transitions (besides Hard Cut = `none`, handled with 0 overlap):
+      1. `dip_to_black`   — Smooth S-curve fade through pure black (chapter breaks / hero shots)
+      2. `crossfade`      — Smooth S-curve film dissolve (slow-mo / emotional continuity)
+      3. `luma_fade`      — Soft organic luminance-weighted dissolve (highlights lead, shadows follow)
+      4. `focus_rack`     — Optical prime-lens defocus-to-refocus pull with subtle breathing scale
+      5. `whip_pan_right` / `whip_pan_left` — Motivated directional motion-blur pan for dynamic B-roll
+    """
     n = min(len(frames_tail_a), len(frames_head_b))
     if n == 0:
         return []
+    t = str(trans_type or "crossfade").strip().lower()
+    if t in ("none", "cut", "hard_cut", ""):
+        half = n // 2
+        return list(frames_tail_a[:half]) + list(frames_head_b[half:n])
+
     h, w = frames_tail_a[0].shape[:2]
     out = []
-
-    # 1. Smooth AI Subject Cutout Reveal (subject_mask_wipe / ai_cutout_reveal)
-    if trans_type in ("subject_mask_wipe", "ai_cutout_reveal"):
-        imA_ref = frames_tail_a[0]
-        imB_ref = frames_head_b[min(n // 2, n - 1)]
-        _, bgA_clean = extract_subject_and_clean_bg(imA_ref)
-        aB_u8, _ = extract_subject_and_clean_bg(imB_ref)
-        aB_f = cv2.GaussianBlur(aB_u8, (9, 9), 0).astype(np.float32) / 255.0
-
-        for i in range(n):
-            p = (i + 1) / float(n + 1)
-            s = smootherstep(p)
-            fA = frames_tail_a[i]
-            fB = frames_head_b[i]
-
-            bg_blend = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
-            sub_p = smootherstep(min(p / 0.65, 1.0))
-            z_sub = 0.92 + 0.08 * sub_p
-            M_sub = np.array([[z_sub, 0, (w / 2.0) * (1 - z_sub)], [0, z_sub, (h * 0.45) * (1 - z_sub)]], dtype=np.float32)
-            w_fB_sub = cv2.warpAffine(fB, M_sub, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-            w_aB = cv2.warpAffine(aB_f, M_sub, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-
-            comp = fast_blend_bgr(w_fB_sub, bg_blend, w_aB * np.float32(sub_p))
-            out.append(comp)
-        return out
-
-    # 2. Trajectory-Aligned Dense Optical Flow Morph
-    if trans_type == "aligned_optical_flow":
-        imA = frames_tail_a[0]
-        imB = frames_head_b[-1]
-        aA, bgA = extract_subject_and_clean_bg(imA)
-        aB, bgB = extract_subject_and_clean_bg(imB)
-
-        def stats(a):
-            ys, xs = np.where(a > 128)
-            if len(ys) == 0:
-                return 0.2 * h, 0.9 * h, 0.5 * w
-            top_y, bot_y = float(np.min(ys)), float(np.max(ys))
-            hx = float(np.mean(xs[ys < top_y + 150])) if np.any(ys < top_y + 150) else float(np.mean(xs))
-            return top_y, bot_y, hx
-
-        stA, stB = stats(aA), stats(aB)
-        dis = cv2.DISOpticalFlow.create()
-        grid_x, grid_y = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-        gA = cv2.cvtColor(imA, cv2.COLOR_BGR2GRAY)
-        gB = cv2.cvtColor(imB, cv2.COLOR_BGR2GRAY)
-        f_AB = cv2.GaussianBlur(dis.calc(gA, gB, None), (25, 25), 0)
-        f_BA = cv2.GaussianBlur(dis.calc(gB, gA, None), (25, 25), 0)
-
-        for i in range(n):
-            s = smootherstep((i + 1) / float(n + 1))
-            tgt_top = (1 - s) * stA[0] + s * stB[0]
-            tgt_bot = (1 - s) * stA[1] + s * stB[1]
-            tgt_hx = (1 - s) * stA[2] + s * stB[2]
-
-            syA = max(tgt_bot - tgt_top, 10.0) / max(stA[1] - stA[0], 10.0)
-            syB = max(tgt_bot - tgt_top, 10.0) / max(stB[1] - stB[0], 10.0)
-            MA = np.array([[1.0, 0.0, tgt_hx - stA[2]], [0.0, syA, tgt_bot - syA * stA[1]]], dtype=np.float32)
-            MB = np.array([[1.0, 0.0, tgt_hx - stB[2]], [0.0, syB, tgt_bot - syB * stB[1]]], dtype=np.float32)
-
-            w_imA = cv2.warpAffine(imA, MA, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            w_aA = cv2.warpAffine(aA, MA, (w, h), borderMode=cv2.BORDER_CONSTANT)
-            w_imB = cv2.warpAffine(imB, MB, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            w_aB = cv2.warpAffine(aB, MB, (w, h), borderMode=cv2.BORDER_CONSTANT)
-
-            mapAx = (grid_x - s * f_BA[:, :, 0] * 0.35).astype(np.float32)
-            mapAy = (grid_y - s * f_BA[:, :, 1] * 0.35).astype(np.float32)
-            mapBx = (grid_x - (1 - s) * f_AB[:, :, 0] * 0.35).astype(np.float32)
-            mapBy = (grid_y - (1 - s) * f_AB[:, :, 1] * 0.35).astype(np.float32)
-
-            fgA = cv2.remap(w_imA, mapAx, mapAy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-            alA = cv2.remap(w_aA, mapAx, mapAy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-            fgB = cv2.remap(w_imB, mapBx, mapBy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-            alB = cv2.remap(w_aB, mapBx, mapBy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-
-            fg = cv2.addWeighted(fgA, 1 - s, fgB, s, 0)
-            al = cv2.GaussianBlur(cv2.addWeighted(alA, 1 - s, alB, s, 0), (5, 5), 0).astype(np.float32) / 255.0
-            bg_clean = cv2.addWeighted(bgA, 1.0 - s, bgB, s, 0)
-            comp = fast_blend_bgr(fg, bg_clean, al)
-            out.append(comp)
-        return out
-
-    sh_flare, sw_flare = max(h // 6, 48), max(w // 6, 48)
-    Yf, Xf = np.ogrid[:sh_flare, :sw_flare]
 
     for i in range(n):
         p = (i + 1) / float(n + 1)
@@ -1592,166 +1530,65 @@ def render_transition_frames(frames_tail_a, frames_head_b, trans_type="whip_pan_
         fA = frames_tail_a[i]
         fB = frames_head_b[i]
 
-        if trans_type.startswith("whip_pan"):
-            canvas = np.zeros_like(fA)
-            if "left" in trans_type:
-                shA = int(w * s)
-                shB = int(-w * (1 - s))
-                if shA < w:
-                    canvas[:, shA:] = fA[:, :w - shA]
-                if shB + w > 0:
-                    canvas[:, :shB + w] = fB[:, -shB:]
-                b_len = int(np.sin(p * np.pi) * 55) + 1
-                if b_len > 2:
-                    canvas = cv2.filter2D(canvas, -1, np.ones((1, b_len), np.float32) / b_len)
-            elif "up" in trans_type:
-                sh = int(h * s)
-                if sh < h:
-                    canvas[:h - sh, :] = fA[sh:, :]
-                if sh > 0:
-                    canvas[h - sh:, :] = fB[:sh, :]
-                b_len = int(np.sin(p * np.pi) * 55) + 1
-                if b_len > 2:
-                    canvas = cv2.filter2D(canvas, -1, np.ones((b_len, 1), np.float32) / b_len)
-            elif "down" in trans_type:
-                sh = int(h * s)
-                if sh < h:
-                    canvas[sh:, :] = fA[:h - sh, :]
-                if sh > 0:
-                    canvas[:sh, :] = fB[h - sh:, :]
-                b_len = int(np.sin(p * np.pi) * 55) + 1
-                if b_len > 2:
-                    canvas = cv2.filter2D(canvas, -1, np.ones((b_len, 1), np.float32) / b_len)
-            else:  # right
-                shA = int(-w * s)
-                shB = int(w * (1 - s))
-                if shA + w > 0:
-                    canvas[:, :shA + w] = fA[:, -shA:]
-                if shB < w:
-                    canvas[:, shB:] = fB[:, :w - shB]
-                b_len = int(np.sin(p * np.pi) * 55) + 1
-                if b_len > 2:
-                    canvas = cv2.filter2D(canvas, -1, np.ones((1, b_len), np.float32) / b_len)
-            out.append(canvas)
-
-        elif trans_type in ("zoom_blur", "cross_zoom"):
-            zA = 1.0 + 0.65 * (s ** 2)
-            zB = 1.0 + 0.65 * ((1.0 - s) ** 2)
-            MA = np.array([[zA, 0, (w / 2.0) * (1 - zA)], [0, zA, (h / 2.0) * (1 - zA)]], dtype=np.float32)
-            MB = np.array([[zB, 0, (w / 2.0) * (1 - zB)], [0, zB, (h / 2.0) * (1 - zB)]], dtype=np.float32)
-            wA = cv2.warpAffine(fA, MA, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            wB = cv2.warpAffine(fB, MB, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            blend = cv2.addWeighted(wA, 1.0 - s, wB, s, 0)
-            blur_str = np.sin(p * np.pi) * 0.14
-            out.append(radial_blur(blend, strength=blur_str, steps=7))
-
-        elif trans_type in ("zoom_out", "pull_back_zoom"):
-            zA = 1.0 - 0.18 * (s ** 1.5)
-            zB = 1.32 - 0.32 * (s ** 1.2)
-            MA = np.array([[zA, 0, (w / 2.0) * (1 - zA)], [0, zA, (h / 2.0) * (1 - zA)]], dtype=np.float32)
-            MB = np.array([[zB, 0, (w / 2.0) * (1 - zB)], [0, zB, (h / 2.0) * (1 - zB)]], dtype=np.float32)
-            wA = cv2.warpAffine(fA, MA, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            wB = cv2.warpAffine(fB, MB, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            blend = cv2.addWeighted(wA, 1.0 - s, wB, s, 0)
-            blur_str = np.sin(p * np.pi) * 0.12
-            out.append(radial_blur(blend, strength=blur_str, steps=7))
-
-        elif trans_type in ("spin_cw", "spin_ccw", "barrel_roll"):
-            direction = -1.0 if trans_type == "spin_ccw" else 1.0
-            angA = direction * 45.0 * (s ** 1.6)
-            angB = -direction * 45.0 * ((1.0 - s) ** 1.6)
-            z_spin = 1.0 + 0.22 * np.sin(p * np.pi)
-            MA = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), angA, z_spin).astype(np.float32)
-            MB = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), angB, z_spin).astype(np.float32)
-            wA = cv2.warpAffine(fA, MA, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            wB = cv2.warpAffine(fB, MB, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            blend = cv2.addWeighted(wA, 1.0 - s, wB, s, 0)
-            out.append(radial_blur(blend, strength=np.sin(p * np.pi) * 0.08, steps=5))
-
-        elif trans_type in ("flash_white", "camera_shutter"):
-            z = 1.0 + 0.06 * np.sin(p * np.pi)
-            blend = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
-            M = np.array([[z, 0, (w / 2.0) * (1 - z)], [0, z, (h / 2.0) * (1 - z)]], dtype=np.float32)
-            warped = cv2.warpAffine(blend, M, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            flash = (np.sin(p * np.pi) ** 2.4) * 0.78
-            white_frame = np.full_like(warped, (240, 250, 255))
-            out.append(cv2.addWeighted(warped, 1.0 - flash, white_frame, flash, 0))
-
-        elif trans_type in ("shake_impact", "bass_shake"):
-            blend = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
-            env = np.sin(p * np.pi) ** 1.5
-            dx = int(np.sin(p * 6.0 * np.pi) * w * 0.025 * env)
-            dy = int(np.cos(p * 5.0 * np.pi) * h * 0.020 * env)
-            z = 1.0 + 0.09 * env
-            M = np.array([[z, 0, (w / 2.0) * (1 - z) + dx], [0, z, (h / 2.0) * (1 - z) + dy]], dtype=np.float32)
-            shaken = cv2.warpAffine(blend, M, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            out.append(radial_blur(shaken, strength=0.06 * env, steps=5))
-
-        elif trans_type in ("film_roll_up", "film_roll_down", "film_roll"):
-            canvas = np.zeros_like(fA)
-            shift = int(h * s)
-            if "down" in trans_type:
-                if shift < h:
-                    canvas[shift:, :] = fA[:h - shift, :]
-                if shift > 0:
-                    canvas[:shift, :] = fB[h - shift:, :]
+        if t == "dip_to_black":
+            # 0.0..0.44: smooth fade out to black; 0.44..0.56: brief cinema breath; 0.56..1.0: smooth fade in
+            if p < 0.44:
+                gain = 1.0 - smootherstep(p / 0.44)
+                out.append(cv2.convertScaleAbs(fA, alpha=float(gain), beta=0))
+            elif p <= 0.56:
+                out.append(np.zeros_like(fA))
             else:
-                if shift < h:
-                    canvas[:h - shift, :] = fA[shift:, :]
-                if shift > 0:
-                    canvas[h - shift:, :] = fB[:shift, :]
-            b_len = int(np.sin(p * np.pi) * 40) + 1
-            if b_len > 2:
-                canvas = cv2.filter2D(canvas, -1, np.ones((b_len, 1), np.float32) / b_len)
-            out.append(canvas)
+                gain = smootherstep((p - 0.56) / 0.44)
+                out.append(cv2.convertScaleAbs(fB, alpha=float(gain), beta=0))
 
-        elif trans_type in ("split_slide", "panel_split"):
-            canvas = fB.copy()
-            dy = int(h * s)
-            if dy < h:
-                canvas[:h - dy, :w // 2] = fA[dy:, :w // 2]
-                canvas[dy:, w // 2:] = fA[:h - dy, w // 2:]
-            out.append(canvas)
-
-        elif trans_type in ("focus_rack", "iris_blur_in"):
-            z = 1.0 + 0.05 * np.sin(p * np.pi)
-            blend = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
-            M = np.array([[z, 0, (w / 2.0) * (1 - z)], [0, z, (h / 2.0) * (1 - z)]], dtype=np.float32)
-            warped = cv2.warpAffine(blend, M, (w, h), borderMode=cv2.BORDER_REFLECT_101)
-            ksize = int(np.sin(p * np.pi) * 25) * 2 + 1
-            if ksize >= 3:
-                warped = cv2.GaussianBlur(warped, (ksize, ksize), 0)
-            out.append(warped)
-
-        elif trans_type in ("light_leak", "flash_glow"):
-            blend = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
-            cx_flare = sw_flare * (0.1 + 0.8 * s)
-            cy_flare = sh_flare * 0.45
-            dist_sq = ((Xf - cx_flare) / (sw_flare * 0.45)) ** 2 + ((Yf - cy_flare) / (sh_flare * 0.55)) ** 2
-            flare_int = (np.exp(-dist_sq * 1.8) * np.sin(p * np.pi) * 0.95).astype(np.float32)
-            flare_small = np.zeros((sh_flare, sw_flare, 3), dtype=np.uint8)
-            flare_small[:, :, 2] = np.clip(255.0 * flare_int, 0, 255).astype(np.uint8)
-            flare_small[:, :, 1] = np.clip(185.0 * (flare_int ** 1.2), 0, 255).astype(np.uint8)
-            flare_small[:, :, 0] = np.clip(95.0 * (flare_int ** 1.6), 0, 255).astype(np.uint8)
-            flare_full = cv2.resize(flare_small, (w, h), interpolation=cv2.INTER_LINEAR)
-            out.append(cv2.add(blend, flare_full))
-
-        elif trans_type == "luma_fade":
+        elif t == "luma_fade":
             grayB = cv2.cvtColor(fB, cv2.COLOR_BGR2GRAY)
             grayB = cv2.GaussianBlur(grayB, (31, 31), 0).astype(np.float32) / 255.0
             mask = np.clip((grayB - (1.0 - s * 1.4)) / 0.4, 0.0, 1.0).astype(np.float32)
             out.append(fast_blend_bgr(fB, fA, mask))
 
-        elif trans_type == "glitch_rgb":
-            base = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
-            strength = int(np.sin(p * np.pi) * 28)
-            res = base.copy()
-            if strength > 1:
-                res[:, strength:, 2] = base[:, :w - strength, 2]
-                res[:, :w - strength, 0] = base[:, strength:, 0]
-            out.append(res)
+        elif t in ("focus_rack", "iris_blur_in"):
+            # Cinema lens rack-focus pull: smooth optical defocus + subtle 3.5% lens breathing
+            env = float(np.sin(p * np.pi))
+            z = 1.0 + 0.035 * env
+            blend = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
+            M = np.array([[z, 0, (w / 2.0) * (1.0 - z)], [0, z, (h / 2.0) * (1.0 - z)]], dtype=np.float32)
+            warped = cv2.warpAffine(blend, M, (w, h), borderMode=cv2.BORDER_REFLECT_101)
+            ksize = int(env * 23) * 2 + 1
+            if ksize >= 3:
+                warped = cv2.GaussianBlur(warped, (ksize, ksize), 0)
+            out.append(warped)
 
-        else:  # crossfade
+        elif t.startswith("whip_pan"):
+            # Motivated directional whip pan with cosine-weighted motion blur and subtle scale momentum
+            env = float(np.sin(p * np.pi))
+            z = 1.0 + 0.04 * env
+            M = np.array([[z, 0, (w / 2.0) * (1.0 - z)], [0, z, (h / 2.0) * (1.0 - z)]], dtype=np.float32)
+            zA = cv2.warpAffine(fA, M, (w, h), borderMode=cv2.BORDER_REFLECT_101)
+            zB = cv2.warpAffine(fB, M, (w, h), borderMode=cv2.BORDER_REFLECT_101)
+            canvas = np.zeros_like(fA)
+            if "left" in t:
+                shA = int(w * s)
+                shB = int(-w * (1.0 - s))
+                if shA < w:
+                    canvas[:, shA:] = zA[:, :w - shA]
+                if shB + w > 0:
+                    canvas[:, :shB + w] = zB[:, -shB:]
+            else:  # right
+                shA = int(-w * s)
+                shB = int(w * (1.0 - s))
+                if shA + w > 0:
+                    canvas[:, :shA + w] = zA[:, -shA:]
+                if shB < w:
+                    canvas[:, shB:] = zB[:, :w - shB]
+            b_len = int(env * 49) + 1
+            if b_len > 2:
+                kx = np.hanning(b_len + 2)[1:-1].astype(np.float32)
+                kx /= max(float(kx.sum()), 1e-6)
+                canvas = cv2.filter2D(canvas, -1, kx.reshape(1, -1))
+            out.append(canvas)
+
+        else:  # crossfade (default smooth S-curve dissolve)
             out.append(cv2.addWeighted(fA, 1.0 - s, fB, s, 0))
 
     return out

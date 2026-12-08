@@ -708,21 +708,48 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
     contact_sheet_path = f"{base_out}_contact_sheet.jpg"
     cv2.imwrite(contact_sheet_path, sheet_canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
+    # Check whether timeline intentionally uses black frames (dip_to_black / fade_in_sec / fade_out_sec)
+    intentional_black_windows = []
+    if isinstance(timeline_cfg, dict):
+        fi_sec = float(timeline_cfg.get("fade_in_sec", 0.0) or 0.0)
+        fo_sec = float(timeline_cfg.get("fade_out_sec", 0.0) or 0.0)
+        vid_dur = total_frames / float(max(fps, 1.0))
+        if fi_sec > 0:
+            intentional_black_windows.append((0.0, fi_sec + 0.15))
+        if fo_sec > 0:
+            intentional_black_windows.append((max(0.0, vid_dur - fo_sec - 0.15), vid_dur + 0.5))
+        if any(
+            isinstance(c.get("transition_to_next"), dict)
+            and str(c["transition_to_next"].get("type", "")).lower() == "dip_to_black"
+            for c in (timeline_cfg.get("clips") or [])
+        ):
+            # Allow brief intentional dip-to-black frames anywhere in timeline (still flags long >0.8s blackouts)
+            intentional_black_windows.append(("dip_to_black", 0.8))
+
+    unexpected_black_frames = []
+    has_dip = any(w[0] == "dip_to_black" for w in intentional_black_windows)
+    time_windows = [w for w in intentional_black_windows if w[0] != "dip_to_black"]
+    for bf in black_frames:
+        ts = bf["time_sec"]
+        in_fade = any(a <= ts <= b for a, b in time_windows)
+        if not in_fade and not has_dip:
+            unexpected_black_frames.append(bf)
+
     recommendations = []
-    if len(black_frames) > 0:
+    if len(unexpected_black_frames) > 0:
         recommendations.append(
-            f"Detected {len(black_frames)} black/blank frame(s) at {[b['time_sec'] for b in black_frames[:5]]}s. "
+            f"Detected {len(unexpected_black_frames)} black/blank frame(s) at {[b['time_sec'] for b in unexpected_black_frames[:5]]}s. "
             "Check clip start_sec/duration_sec or transition overlap."
         )
     if len(abrupt_jumps) > 2:
         recommendations.append(
-            f"Detected {len(abrupt_jumps)} high luminance jump(s). Consider using 'luma_fade', 'light_leak', or 'crossfade' with transition_duration_sec >= 0.45."
+            f"Detected {len(abrupt_jumps)} high luminance jump(s). Consider using 'dip_to_black', 'luma_fade', or 'crossfade' with transition_duration_sec >= 0.45."
         )
     if not recommendations:
         recommendations.append("All automated signal checks passed. Inspect the contact sheet visually via view_file to verify subject framing and transition aesthetics.")
 
     report = {
-        "passed": len(black_frames) == 0 and total_frames > 0,
+        "passed": len(unexpected_black_frames) == 0 and total_frames > 0,
         "video_path": os.path.abspath(video_path),
         "contact_sheet_path": os.path.abspath(contact_sheet_path),
         "resolution": f"{w_vid}x{h_vid}",
@@ -940,7 +967,9 @@ def cmd_render(args):
         encoder = resolve_video_encoder(requested_enc)
     global_color_grade = tl.get("color_grade", None)
     global_color_adjust = tl.get("color_adjust", None)
-    enable_sfx = bool(tl.get("enable_transition_sfx", True))
+    enable_sfx = bool(tl.get("enable_transition_sfx", False))
+    fade_in_tl_sec = max(0.0, float(tl.get("fade_in_sec", 0.0) or 0.0))
+    fade_out_tl_sec = max(0.0, float(tl.get("fade_out_sec", 0.0) or 0.0))
     global_sub_style = tl.get("subtitle_style", "clean_minimal")
     global_sub_pos = tl.get("subtitle_position", "bottom")
     global_sub_y_pct = tl.get("subtitle_y_pct", None)
@@ -986,12 +1015,20 @@ def cmd_render(args):
 
     for idx, clip_cfg in enumerate(clips):
         _emit_progress("prepare", 10 + int(20 * idx / max(len(clips), 1)), f"Preparing clip {idx + 1}/{len(clips)}...")
-        next_trans = clip_cfg.get("transition_to_next", {})
+        next_trans = clip_cfg.get("transition_to_next")
         if isinstance(next_trans, str):
-            next_trans = {"type": next_trans, "duration_sec": 0.45}
-        trans_out_type = next_trans.get("type", "crossfade")
-        trans_out_sec = float(next_trans.get("duration_sec", 0.45)) if idx < len(clips) - 1 else 0.0
-        overlap_out = int(round(trans_out_sec * target_fps)) if idx < len(clips) - 1 else 0
+            next_trans = {"type": next_trans}
+        elif not isinstance(next_trans, dict):
+            next_trans = {}
+        raw_t_type = str(next_trans.get("type", "none") or "none").strip().lower()
+        if raw_t_type in ("none", "cut", "hard_cut", "") or idx >= len(clips) - 1:
+            trans_out_type = "none"
+            trans_out_sec = 0.0
+        else:
+            trans_out_type = raw_t_type
+            default_dur = 0.60 if trans_out_type == "dip_to_black" else (0.30 if trans_out_type.startswith("whip_pan") else 0.50)
+            trans_out_sec = max(0.0, float(next_trans.get("duration_sec", default_dur)))
+        overlap_out = int(round(trans_out_sec * target_fps)) if trans_out_sec > 0 and idx < len(clips) - 1 else 0
         overlap_in = prev_overlap_frames
 
         if is_slice:
@@ -1102,6 +1139,9 @@ def cmd_render(args):
         abs_frame_idx = 0
         detected_face_xy = None
 
+        fade_in_frames = int(round(fade_in_tl_sec * target_fps))
+        fade_out_frames = int(round(fade_out_tl_sec * target_fps))
+
         def _write_frame(frm):
             nonlocal last_pct_emitted, abs_frame_idx, detected_face_xy
             in_win = (not is_slice) or (win_start_frame <= abs_frame_idx < win_end_frame)
@@ -1124,6 +1164,18 @@ def cmd_render(args):
                         default_color=global_sub_color,
                         default_size=global_sub_size,
                     )
+                # Optional cinema intro fade-in from black / outro fade-out to black
+                fade_gain = 1.0
+                if fade_in_frames > 0 and abs_frame_idx < fade_in_frames:
+                    u = (abs_frame_idx + 1) / float(fade_in_frames + 1)
+                    fade_gain = min(fade_gain, u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+                if fade_out_frames > 0 and total_expected_frames > 0:
+                    rem = total_expected_frames - 1 - abs_frame_idx
+                    if rem < fade_out_frames:
+                        u = max(0.0, (rem + 1) / float(fade_out_frames + 1))
+                        fade_gain = min(fade_gain, u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+                if fade_gain < 0.999:
+                    frm = cv2.convertScaleAbs(frm, alpha=float(fade_gain), beta=0)
                 pipe.write(frm)
                 pct = 30 + int(52 * min(pipe.frame_count / float(slice_expected_frames), 1.0))
                 if pct >= last_pct_emitted + 5:

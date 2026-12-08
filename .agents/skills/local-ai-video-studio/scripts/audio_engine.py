@@ -104,18 +104,10 @@ def _synthesize_sfx(kind, duration_sec=0.45, sr=SAMPLE_RATE):
 
 
 def map_transition_to_sfx_kind(trans_type):
-    """Maps any of the 18 studio transition types to the appropriate procedural SFX profile."""
-    t = str(trans_type).lower()
-    if t.startswith("whip_pan") or t in ("spin_cw", "spin_ccw", "barrel_roll"):
+    """Maps any of the pro cinema transition types to an optional SFX profile."""
+    t = str(trans_type or "").lower()
+    if t.startswith("whip_pan"):
         return "whip_whoosh"
-    if t in ("zoom_blur", "cross_zoom", "zoom_out", "pull_back_zoom", "subject_mask_wipe", "ai_cutout_reveal", "aligned_optical_flow"):
-        return "zoom_swoosh"
-    if t in ("flash_white", "camera_shutter"):
-        return "camera_shutter"
-    if t in ("shake_impact", "bass_shake", "glitch_rgb"):
-        return "bass_impact"
-    if t in ("film_roll_up", "film_roll_down", "film_roll", "split_slide", "panel_split"):
-        return "film_roll"
     return "shimmer_glow"
 
 
