@@ -16,7 +16,8 @@ param(
     [string]$TargetRoot = "D:\SonyCamera",
     [string]$ExpectedSerial = "D0CBE020DAA4",
     [string]$ExpectedFriendlyName = "Sony DSC",
-    [int64]$MinFreeSpaceSafetyBytes = 2GB
+    [int64]$MinFreeSpaceSafetyBytes = 2GB,
+    [int]$CopyBufferSizeBytes = 4MB
 )
 
 Set-StrictMode -Version Latest
@@ -194,6 +195,83 @@ function Build-ExistingIndex {
     return $index
 }
 
+function Copy-AndVerifyBuffered {
+    param(
+        [string]$SourcePath,
+        [string]$TempDestPath,
+        [int]$BufferSizeBytes = 4MB
+    )
+
+    $buffer = New-Object byte[] $BufferSizeBytes
+    $srcStream = $null
+    $dstStream = $null
+    $verifyStream = $null
+    $srcSha = $null
+    $dstSha = $null
+
+    try {
+        $srcSha = [System.Security.Cryptography.SHA256]::Create()
+        $srcStream = [System.IO.FileStream]::new(
+            $SourcePath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read,
+            $BufferSizeBytes,
+            [System.IO.FileOptions]::SequentialScan
+        )
+        $dstStream = [System.IO.FileStream]::new(
+            $TempDestPath,
+            [System.IO.FileMode]::Create,
+            [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None,
+            $BufferSizeBytes
+        )
+
+        # Pass 1: Single sequential 4 MB-buffered read from SD card -> write to .part + hash on-the-fly
+        while (($bytesRead = $srcStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            $dstStream.Write($buffer, 0, $bytesRead)
+            [void]$srcSha.TransformBlock($buffer, 0, $bytesRead, $null, 0)
+        }
+        [void]$srcSha.TransformFinalBlock($buffer, 0, 0)
+        $srcHash = ([System.BitConverter]::ToString($srcSha.Hash)).Replace("-", "")
+
+        $dstStream.Flush()
+        $dstStream.Dispose()
+        $dstStream = $null
+        $srcStream.Dispose()
+        $srcStream = $null
+
+        # Pass 2: Buffered 4 MB sequential read-back of written .part file on local SSD for end-to-end SHA-256 verification
+        $dstSha = [System.Security.Cryptography.SHA256]::Create()
+        $verifyStream = [System.IO.FileStream]::new(
+            $TempDestPath,
+            [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read,
+            [System.IO.FileShare]::Read,
+            $BufferSizeBytes,
+            [System.IO.FileOptions]::SequentialScan
+        )
+        while (($bytesRead = $verifyStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+            [void]$dstSha.TransformBlock($buffer, 0, $bytesRead, $null, 0)
+        }
+        [void]$dstSha.TransformFinalBlock($buffer, 0, 0)
+        $dstHash = ([System.BitConverter]::ToString($dstSha.Hash)).Replace("-", "")
+
+        if ($srcHash -ne $dstHash) {
+            throw "SHA-256 mismatch! Source=$srcHash Dest=$dstHash"
+        }
+
+        return $srcHash
+    }
+    finally {
+        if ($verifyStream) { $verifyStream.Dispose() }
+        if ($dstStream)    { $dstStream.Dispose() }
+        if ($srcStream)    { $srcStream.Dispose() }
+        if ($dstSha)       { $dstSha.Dispose() }
+        if ($srcSha)       { $srcSha.Dispose() }
+    }
+}
+
 # --- Single-instance Mutex ---
 $mutexCreated = $false
 $mutex = New-Object System.Threading.Mutex($true, "Local\SonyA6700AutoIngestMutex", [ref]$mutexCreated)
@@ -361,15 +439,9 @@ try {
         Write-Log "Copying $($item.RelativePath) ($sizeMB MB) -> $destPath ..."
 
         try {
-            Copy-Item -LiteralPath $f.FullName -Destination $tmpPath -Force
-
-            # Byte-for-byte SHA-256 verification
-            $srcHash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-            $dstHash = (Get-FileHash -LiteralPath $tmpPath -Algorithm SHA256).Hash
-
-            if ($srcHash -ne $dstHash) {
-                throw "SHA-256 mismatch! Source=$srcHash Dest=$dstHash"
-            }
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            $srcHash = Copy-AndVerifyBuffered -SourcePath $f.FullName -TempDestPath $tmpPath -BufferSizeBytes $CopyBufferSizeBytes
+            $sw.Stop()
 
             Move-Item -LiteralPath $tmpPath -Destination $destPath -Force
             # Preserve original camera capture timestamp
@@ -389,7 +461,10 @@ try {
             Save-Manifest -Path $ManifestPath -BackupPath $ManifestBak -Entries $manifestList.ToArray()
 
             $copiedCount++
-            Write-Log "  [VERIFIED OK] $($f.Name) (SHA-256 match)"
+            $elapsedSec = [math]::Max($sw.Elapsed.TotalSeconds, 0.01)
+            $speedMBs   = [math]::Round(($f.Length / 1MB) / $elapsedSec, 1)
+            $elapsedStr = [math]::Round($elapsedSec, 1)
+            Write-Log "  [VERIFIED OK] $($f.Name) (SHA-256 match | ${elapsedStr}s @ ${speedMBs} MB/s)"
         } catch {
             # Always clean up incomplete .part file so no corrupted/partial file ever stays on disk
             if (Test-Path -LiteralPath $tmpPath) {
