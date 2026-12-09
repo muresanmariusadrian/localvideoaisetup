@@ -289,6 +289,79 @@ def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=No
     return left, right
 
 
+def synthesize_mechanical_keyboard_sfx(duration_sec, sr=SAMPLE_RATE, chars=None, seed=42):
+    """Synthesizes a crisp, realistic tactile mechanical keyboard typing sequence (thocky keycap
+    bottom-out + tactile switch click + subtle return upstroke + spacebar thump + natural stereo width)."""
+    n_total = max(int(round(duration_sec * sr)), sr // 4)
+    out_l = np.zeros(n_total, dtype=np.float32)
+    out_r = np.zeros(n_total, dtype=np.float32)
+    rng = np.random.default_rng(int(seed))
+
+    est_keys = int(chars) if chars else max(4, int(round(duration_sec * 10.5)))
+    # Leave a tiny 60ms margin at start and 120ms tail at end
+    usable_dur = max(duration_sec - 0.18, 0.20)
+    avg_step = usable_dur / float(max(est_keys, 1))
+    times = []
+    t_cur = 0.04
+    for k in range(est_keys):
+        times.append(t_cur)
+        jitter = float(rng.uniform(0.68, 1.32))
+        t_cur += avg_step * jitter
+        if t_cur > duration_sec - 0.10:
+            break
+
+    key_len = int(0.055 * sr)
+    tk = np.arange(key_len, dtype=np.float32) / float(sr)
+
+    for idx_k, t_hit in enumerate(times):
+        is_space = (idx_k > 0 and (idx_k % 6 == 0))
+        is_enter = (idx_k == len(times) - 1 and len(times) >= 5)
+
+        # 1. Tactile click transient (sharp high-frequency impulse)
+        noise = rng.standard_normal(key_len).astype(np.float32)
+        click_env = np.exp(-tk / (0.0022 if not is_space else 0.0032))
+        click_f = float(rng.uniform(3100.0, 4600.0))
+        click = (noise * 0.55 + np.sin(2.0 * np.pi * click_f * tk) * 0.45) * click_env * 0.50
+
+        # 2. Keycap bottom-out "thock" (woody low-mid body resonance)
+        thock_f1 = float(rng.uniform(340.0, 480.0)) if (is_space or is_enter) else float(rng.uniform(520.0, 760.0))
+        thock_f2 = float(rng.uniform(1150.0, 1650.0))
+        thock_env = np.exp(-tk / (0.016 if (is_space or is_enter) else 0.011))
+        thock = (
+            np.sin(2.0 * np.pi * thock_f1 * tk) * 0.65
+            + np.sin(2.0 * np.pi * thock_f2 * tk) * 0.35
+        ) * thock_env * (0.72 if (is_space or is_enter) else 0.55)
+
+        # 3. Subtle keycap upstroke return ~26ms later
+        up_delay = int(rng.uniform(0.022, 0.032) * sr)
+        up = np.zeros(key_len, dtype=np.float32)
+        if up_delay < key_len - 16:
+            tu = tk[: key_len - up_delay]
+            up_env = np.exp(-tu / 0.004)
+            up_f = float(rng.uniform(2200.0, 3200.0))
+            up[up_delay:] = (rng.standard_normal(tu.size).astype(np.float32) * 0.4 + np.sin(2.0 * np.pi * up_f * tu) * 0.6) * up_env * 0.16
+
+        vel = float(rng.uniform(0.75, 1.08)) * (1.15 if is_enter else 1.0)
+        sig = (click + thock + up) * vel
+
+        pan = float(rng.uniform(-0.32, 0.32))
+        g_l = np.sqrt(0.5 * (1.0 - pan))
+        g_r = np.sqrt(0.5 * (1.0 + pan))
+
+        i0 = int(round(t_hit * sr))
+        i1 = min(n_total, i0 + key_len)
+        seg_n = i1 - i0
+        if seg_n > 0:
+            out_l[i0:i1] += sig[:seg_n] * g_l
+            out_r[i0:i1] += sig[:seg_n] * g_r
+
+    peak = max(float(np.max(np.abs(out_l))), float(np.max(np.abs(out_r))), 1e-6)
+    if peak > 0.85:
+        out_l *= 0.85 / peak
+        out_r *= 0.85 / peak
+    return out_l, out_r
+
+
 def build_timeline_master_audio(
     clip_audio_segments,
     transition_log,
@@ -297,6 +370,8 @@ def build_timeline_master_audio(
     output_wav_path,
     enable_sfx=True,
     sfx_volume=0.36,
+    audio_mutes=None,
+    sfx_events=None,
 ):
     """Builds a frame-accurate master stereo WAV combining:
     1. Native audio from all video clips in the timeline (with raised-cosine crossfades across transitions),
@@ -366,10 +441,83 @@ def build_timeline_master_audio(
             voice_r[idx0:idx1] += r_seg[:copy_n]
             has_clip_audio = True
 
-    # 2. Mix synthesized transition SFX
+    # 1b. Apply smooth raised-cosine voice mutes (e.g. muting off-camera interviewer questions)
+    if has_clip_audio and audio_mutes:
+        for m in audio_mutes:
+            m_start = max(0.0, float(m.get("start_sec", 0.0)))
+            m_end = min(total_duration_sec, float(m.get("end_sec", m_start)))
+            m_fade = max(0.015, float(m.get("fade_sec", 0.08)))
+            if m_end <= m_start:
+                continue
+            i0 = max(0, int(round(m_start * SAMPLE_RATE)))
+            i1 = min(total_samples, int(round(m_end * SAMPLE_RATE)))
+            fn = min(int(round(m_fade * SAMPLE_RATE)), max((i1 - i0) // 2, 1))
+            # Fade down into mute
+            f_dn_start = max(0, i0 - fn // 2)
+            f_dn_end = min(total_samples, f_dn_start + fn)
+            if f_dn_end > f_dn_start:
+                c_dn = np.cos(np.linspace(0.0, np.pi * 0.5, f_dn_end - f_dn_start, dtype=np.float32)) ** 2
+                voice_l[f_dn_start:f_dn_end] *= c_dn
+                voice_r[f_dn_start:f_dn_end] *= c_dn
+            # Zero interior
+            z0 = f_dn_end
+            f_up_end = min(total_samples, i1 + fn // 2)
+            f_up_start = max(z0, f_up_end - fn)
+            if f_up_start > z0:
+                voice_l[z0:f_up_start] = 0.0
+                voice_r[z0:f_up_start] = 0.0
+            # Fade back up out of mute
+            if f_up_end > f_up_start:
+                c_up = np.sin(np.linspace(0.0, np.pi * 0.5, f_up_end - f_up_start, dtype=np.float32)) ** 2
+                voice_l[f_up_start:f_up_end] *= c_up
+                voice_r[f_up_start:f_up_end] *= c_up
+
+    # 2. Mix synthesized transition SFX & custom timed SFX events (e.g. mechanical keyboard)
     sfx_l = np.zeros(total_samples, dtype=np.float32)
     sfx_r = np.zeros(total_samples, dtype=np.float32)
     has_sfx = False
+    if sfx_events:
+        real_kb_wav = r"D:\VideoAIEditingLocal\models\sfx\mechanical_keyboard_real.wav"
+        for ev_idx, ev in enumerate(sfx_events):
+            ev_type = str(ev.get("type", "mechanical_keyboard")).lower().strip()
+            ev_start = max(0.0, float(ev.get("start_sec", 0.0)))
+            ev_dur = max(0.15, float(ev.get("duration_sec", 1.5)))
+            ev_vol = float(ev.get("volume", 0.65))
+            src_off = float(ev.get("source_offset_sec", 0.0))
+            if ev_type == "mechanical_keyboard" and os.path.exists(real_kb_wav):
+                l_s, r_s = decode_stereo_pcm(real_kb_wav, sr=SAMPLE_RATE, start_sec=src_off, duration_sec=ev_dur)
+                if l_s is not None and l_s.size > 0:
+                    # Smooth 35ms fade-in and 140ms fade-out so typing starts/stops naturally
+                    fi_n = min(int(0.035 * SAMPLE_RATE), l_s.size // 4)
+                    fo_n = min(int(0.140 * SAMPLE_RATE), l_s.size // 3)
+                    if fi_n > 4:
+                        c_in = np.linspace(0.0, 1.0, fi_n, dtype=np.float32)
+                        l_s[:fi_n] *= c_in
+                        r_s[:fi_n] *= c_in
+                    if fo_n > 4:
+                        c_out = np.linspace(1.0, 0.0, fo_n, dtype=np.float32)
+                        l_s[-fo_n:] *= c_out
+                        r_s[-fo_n:] *= c_out
+            elif ev_type == "mechanical_keyboard":
+                l_s, r_s = synthesize_mechanical_keyboard_sfx(
+                    duration_sec=ev_dur,
+                    sr=SAMPLE_RATE,
+                    chars=ev.get("chars"),
+                    seed=42 + ev_idx * 17,
+                )
+            elif ev.get("path") and os.path.exists(ev.get("path")):
+                l_s, r_s = decode_stereo_pcm(ev.get("path"), sr=SAMPLE_RATE, start_sec=src_off, duration_sec=ev_dur)
+            else:
+                continue
+            if l_s is None or l_s.size == 0:
+                continue
+            idx0 = max(0, int(round(ev_start * SAMPLE_RATE)))
+            idx1 = min(total_samples, idx0 + l_s.size)
+            seg_len = idx1 - idx0
+            if seg_len > 0:
+                sfx_l[idx0:idx1] += l_s[:seg_len] * ev_vol
+                sfx_r[idx0:idx1] += r_s[:seg_len] * ev_vol
+                has_sfx = True
     if enable_sfx and transition_log:
         for tr in transition_log:
             t_type = tr.get("type", "crossfade")

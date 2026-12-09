@@ -1356,6 +1356,8 @@ def cmd_render(args):
                 output_wav_path=raw_master_wav,
                 enable_sfx=enable_sfx,
                 sfx_volume=sfx_vol,
+                audio_mutes=tl.get("audio_mutes"),
+                sfx_events=tl.get("sfx_events"),
             )
             if wrote_audio:
                 if is_slice and slice_start_sec > 0.0:

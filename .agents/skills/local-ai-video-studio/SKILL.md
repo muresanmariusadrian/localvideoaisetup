@@ -51,4 +51,10 @@ When editing Sony a6700 `4K 25p 4:2:2 10-bit S-Cinetone` footage into cinematic 
   - **Never synthesize AI/procedural music or transition SFX.**
   - **When camera speech is present (DJI Mic)**: Keep clean natural voice (`-14 LUFS`) and generate **Romanian subtitles only** (`clean_minimal`).
   - **When camera audio is silent/missing**: Warn the user, skip subtitles completely (no English placeholder captions), and export a clean silent video ready for real music (e.g., Ludovico Einaudi in Instagram Reels).
-- **Clean `EditateVideo\` Folder**: Write temporary QC contact sheets/reports to `D:\VideoAIEditingLocal\exports\` or scratch — keep `D:\SonyCamera\EditateVideo\` clean with only the final approved `.mp4` exports.
+- **Clean `EditateVideo\` Folder**: Write temporary QC contact sheets/reports to `D:\VideoAIEditingLocal\exports\` or scratch — keep `D:\SonyCamera\EditateVideo\` clean with only the final approved `.mp4` exports (and final branded cover `.jpg` when requested).
+
+## Alexandra Instagram Brand Preset (Saved Default for Alexandra Reels)
+- **Spoken Subtitles**: `subtitle_style: "clean_minimal"`, `subtitle_font: "segoe"`, `subtitle_size: 46`, `subtitle_color: "#FFFFFF"`, `subtitle_y_pct: 57` (upper chest level, closer to head), **always 1 single line (`max_lines: 1`, max 3–4 words per cue)** (matches iPhone/IG Clean Regular).
+- **Off-Camera Questions**: Mute interviewer voice via `audio_mutes`, add real Cherry MX Blue keyboard recording (`models/sfx/mechanical_keyboard_real.wav`) via `sfx_events` (`type: "mechanical_keyboard"`, `volume: 0.72`), and render question cue with `font: "georgia"`, `size: 84`, `color: "#FFFFFF"`, `y_pct: 20`, `animation: "typewriter_drop"` (zero-jitter character-by-character typing with cursor + gentle drop from top).
+- **Seated Talking-Head Transitions**: `fade_in_sec: 0.9`, `fade_out_sec: 1.1`, and `dip_to_black` (`0.56–0.72s`) between focal-length cuts (`1.0× → 1.12× → 1.18× → 1.04×`) for zero ghosting.
+- **Branded Cover Photo**: Run `tools/generate_alexandra_cover.py --input <video> --timestamp <sec> --output <jpg> --top-text "<Black Tilted +3°>" --bottom-lines "<Green Line 1>" "<Green Line 2>"` (Black `#0E0E0E` + Deep Forest Green `#144D2E` at `y=74%` IG grid safe zone).

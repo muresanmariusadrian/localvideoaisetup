@@ -824,8 +824,8 @@ def composite_title_on_frame(frame_bgr, plate_tuple, frame_idx, total_frames):
 # ROMANIAN SUBTITLE ENGINE (INSTAGRAM REELS SAFE-ZONE + KARAOKE WORD HIGHLIGHT)
 # ==============================================================================
 
-def _wrap_subtitle_words(words_list, max_chars_per_line=28):
-    """Wraps a list of word strings into 1 or 2 balanced lines."""
+def _wrap_subtitle_words(words_list, max_chars_per_line=28, max_lines=2):
+    """Wraps a list of word strings into up to `max_lines` balanced lines."""
     if not words_list:
         return []
     lines = []
@@ -833,7 +833,7 @@ def _wrap_subtitle_words(words_list, max_chars_per_line=28):
     curr_len = 0
     for idx, w_str in enumerate(words_list):
         add_len = len(w_str) + (1 if curr else 0)
-        if curr and (curr_len + add_len > max_chars_per_line) and len(lines) < 1:
+        if curr and (curr_len + add_len > max_chars_per_line) and len(lines) < (max_lines - 1):
             lines.append(curr)
             curr = [(idx, w_str)]
             curr_len = len(w_str)
@@ -958,6 +958,9 @@ def build_subtitle_plate(
     font_name=None,
     text_color=None,
     font_size_base=None,
+    max_lines_override=None,
+    reveal_chars=None,
+    show_cursor=False,
 ):
     """Renders and caches a crisp RGBA subtitle plate (bgr, alpha_f32) with full Romanian diacritics
     positioned inside the Instagram Reels Safe Zone (or exact y_pct 10..90)."""
@@ -970,13 +973,16 @@ def build_subtitle_plate(
     y_pct_val = float(np.clip(float(y_pct), 8.0, 92.0)) if y_pct is not None else None
     font_key = str(font_name or "").lower().strip() or None
     color_key = str(text_color or "").strip() or None
-    size_val = int(np.clip(int(font_size_base), 22, 84)) if font_size_base is not None else None
+    size_val = int(np.clip(int(font_size_base), 22, 120)) if font_size_base is not None else None
     hl_tuple = tuple(sorted(str(x).lower().strip(".,!?") for x in (highlight_words or [])))
-    cache_key = (w, h, clean_text, style, position, active_word_idx, hl_tuple, y_pct_val, font_key, color_key, size_val)
+    ml_val = int(max_lines_override) if max_lines_override is not None else None
+    rc_val = int(reveal_chars) if reveal_chars is not None else None
+    sc_val = bool(show_cursor) if rc_val is not None else False
+    cache_key = (w, h, clean_text, style, position, active_word_idx, hl_tuple, y_pct_val, font_key, color_key, size_val, ml_val, rc_val, sc_val)
     if cache_key in _SUBTITLE_PLATE_CACHE:
         return _SUBTITLE_PLATE_CACHE[cache_key]
 
-    if len(_SUBTITLE_PLATE_CACHE) > 32:
+    if len(_SUBTITLE_PLATE_CACHE) > 128:
         _SUBTITLE_PLATE_CACHE.clear()
 
     pil_rgba = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -1009,8 +1015,16 @@ def build_subtitle_plate(
 
     words_raw = clean_text.split()
     is_tall_reel = (h / float(max(w, 1))) >= 1.5
-    max_chars = 24 if is_tall_reel else (30 if w <= h else 42)
-    lines = _wrap_subtitle_words(words_raw, max_chars_per_line=max_chars)
+    if ml_val == 1:
+        max_chars = 999
+        max_lines = 1
+    elif base_px >= 70 and is_tall_reel:
+        max_chars = 19
+        max_lines = ml_val if ml_val else 3
+    else:
+        max_chars = 24 if is_tall_reel else (30 if w <= h else 42)
+        max_lines = ml_val if ml_val else 2
+    lines = _wrap_subtitle_words(words_raw, max_chars_per_line=max_chars, max_lines=max_lines)
     if not lines:
         return None
 
@@ -1020,7 +1034,7 @@ def build_subtitle_plate(
     line_metrics = []
     max_line_w = 0
     total_text_h = 0
-    line_gap = int(round(10 * scale_ref))
+    line_gap = int(round((18 if base_px >= 70 else 10) * scale_ref))
 
     for ln in lines:
         ln_str = " ".join(w_str for _, w_str in ln)
@@ -1081,8 +1095,10 @@ def build_subtitle_plate(
 
     stroke_w = max(int(round(4 * scale_ref)), 2)
     cur_y = y0 + pad_y
+    rem_chars = rc_val
+    cursor_drawn = False
 
-    for ln, lw, lh, y_off in line_metrics:
+    for line_idx, (ln, lw, lh, y_off) in enumerate(line_metrics):
         cur_x = (w - lw) // 2
         draw_y = cur_y - y_off
 
@@ -1092,6 +1108,19 @@ def build_subtitle_plate(
             draw.text((cur_x, draw_y), ln_str, font=font, fill=(custom_rgba or (255, 232, 66, 255)), stroke_width=stroke_w, stroke_fill=(12, 12, 16, 255))
         elif style == "clean_minimal":
             ln_str = " ".join(w_str for _, w_str in ln)
+            draw_cursor_here = False
+            if rem_chars is not None:
+                if rem_chars <= 0:
+                    cur_y += lh + line_gap
+                    continue
+                if rem_chars < len(ln_str):
+                    ln_str = ln_str[:rem_chars]
+                    rem_chars = 0
+                    draw_cursor_here = sc_val and (not cursor_drawn)
+                else:
+                    rem_chars -= len(ln_str) + 1
+                    if rem_chars <= 0 or line_idx == len(line_metrics) - 1:
+                        draw_cursor_here = sc_val and (not cursor_drawn)
             # Soft feathered shadow layer (zero box, zero harsh cartoon stroke)
             sh_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
             sh_draw = ImageDraw.Draw(sh_layer)
@@ -1100,7 +1129,16 @@ def build_subtitle_plate(
             sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(int(round(7 * scale_ref)), 3)))
             pil_rgba = Image.alpha_composite(pil_rgba, sh_layer)
             draw = ImageDraw.Draw(pil_rgba)
-            draw.text((cur_x, draw_y), ln_str, font=font, fill=(custom_rgba or (250, 249, 246, 255)))
+            txt_col = (custom_rgba or (250, 249, 246, 255))
+            draw.text((cur_x, draw_y), ln_str, font=font, fill=txt_col)
+            if draw_cursor_here:
+                p_bb = draw.textbbox((cur_x, draw_y), ln_str, font=font) if ln_str else (cur_x, cur_y, cur_x, cur_y + lh)
+                cx_bar = p_bb[2] + max(int(round(5 * scale_ref)), 3)
+                cw_bar = max(int(round(4 * scale_ref)), 2)
+                cy0_bar = cur_y + int(round(lh * 0.06))
+                cy1_bar = cur_y + int(round(lh * 0.96))
+                draw.rectangle([cx_bar, cy0_bar, cx_bar + cw_bar, cy1_bar], fill=txt_col)
+                cursor_drawn = True
         elif style == "minimal_outline":
             ln_str = " ".join(w_str for _, w_str in ln)
             draw.text((cur_x + 2, draw_y + 3), ln_str, font=font, fill=(0, 0, 0, 185), stroke_width=stroke_w, stroke_fill=(0, 0, 0, 185))
@@ -1406,6 +1444,7 @@ def composite_subtitle_on_frame(
     text_color = active_cue.get("color", default_color)
     font_size_base = active_cue.get("size", default_size)
     highlight_words = active_cue.get("highlight_words", None)
+    max_lines_override = active_cue.get("max_lines", None)
 
     # Determine active word index if style is reel_karaoke or tiktok_pop
     active_word_idx = None
@@ -1423,6 +1462,17 @@ def composite_subtitle_on_frame(
             active_word_idx = int(rel_p * len(words_list))
 
     h, w = frame_bgr.shape[:2]
+    dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.15)
+    anim = str(active_cue.get("animation") or "").lower().strip()
+    reveal_chars = None
+    show_cursor = False
+    if anim == "typewriter_drop":
+        elapsed = max(0.0, t_sec - active_cue["start_sec"])
+        type_dur = float(active_cue.get("type_duration_sec", min(dur * 0.72, 1.9)))
+        total_ch = max(len(text), 1)
+        reveal_chars = max(1, min(total_ch, int(round((elapsed / max(type_dur, 0.12)) * total_ch))))
+        show_cursor = (elapsed < type_dur + 0.30) and (elapsed < type_dur or (int(elapsed * 6.0) % 2 == 0))
+
     plate = build_subtitle_plate(
         w,
         h,
@@ -1435,12 +1485,33 @@ def composite_subtitle_on_frame(
         font_name=font_name,
         text_color=text_color,
         font_size_base=font_size_base,
+        max_lines_override=max_lines_override,
+        reveal_chars=reveal_chars,
+        show_cursor=show_cursor,
     )
     if plate is None:
         return frame_bgr
 
     s_bgr, s_alpha = plate
-    dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.15)
+    if anim in ("drop_from_top", "typewriter_drop"):
+        elapsed = t_sec - active_cue["start_sec"]
+        rem = active_cue["end_sec"] - t_sec
+        is_tw = (anim == "typewriter_drop")
+        slide_dur = min(0.50 if is_tw else 0.55, dur * 0.40)
+        fade_in = smootherstep(min(elapsed / (0.16 if is_tw else min(0.32, dur * 0.35)), 1.0))
+        fade_out = smootherstep(min(rem / min(0.26, dur * 0.30), 1.0))
+        vis = float(fade_in * fade_out)
+        if vis <= 0.01:
+            return frame_bgr
+        slide_p = smootherstep(min(elapsed / max(slide_dur, 0.05), 1.0))
+        dy = -int(round((1.0 - slide_p) * h * (0.14 if is_tw else 0.24)))
+        if dy != 0:
+            M = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, float(dy)]], dtype=np.float32)
+            w_bgr = cv2.warpAffine(s_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+            w_a = cv2.warpAffine(s_alpha, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT) * np.float32(vis)
+            return fast_blend_bgr(w_bgr, frame_bgr, w_a)
+        return fast_blend_bgr(s_bgr, frame_bgr, s_alpha * np.float32(vis))
+
     fade_in = smootherstep(min((t_sec - active_cue["start_sec"]) / min(0.10, dur * 0.25), 1.0))
     fade_out = smootherstep(min((active_cue["end_sec"] - t_sec) / min(0.10, dur * 0.25), 1.0))
     vis = float(fade_in * fade_out)
@@ -1670,7 +1741,25 @@ def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade
         fA = frames_tail_a[i]
         fB = frames_head_b[i]
 
-        if t == "dip_to_black":
+        if t in ("zoom_in", "smooth_zoom_in"):
+            # Silky cinema optical zoom-in: scales Clip A smoothly up (+14%) centered on upper subject
+            # so it lands cleanly on Clip B's tighter focal length with zero double-head ghosting.
+            cx, cy = w * 0.48, h * 0.42
+            zA = 1.0 + 0.14 * s
+            MA = np.array([[zA, 0.0, cx * (1.0 - zA)], [0.0, zA, cy * (1.0 - zA)]], dtype=np.float32)
+            wA = cv2.warpAffine(fA, MA, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+            zB = 1.0 + 0.025 * (1.0 - s)
+            MB = np.array([[zB, 0.0, cx * (1.0 - zB)], [0.0, zB, cy * (1.0 - zB)]], dtype=np.float32)
+            wB = cv2.warpAffine(fB, MB, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT_101)
+            b_mix = smootherstep(float(np.clip((p - 0.22) / 0.66, 0.0, 1.0)))
+            blended = cv2.addWeighted(wA, 1.0 - b_mix, wB, b_mix, 0)
+            env = float(np.sin(p * np.pi))
+            k = int(round(env * 4.5)) * 2 + 1
+            if k >= 3:
+                blended = cv2.GaussianBlur(blended, (k, k), 0)
+            out.append(blended)
+
+        elif t == "dip_to_black":
             # Crisp 1-frame cinema dip through black (symmetric S-curve, zero sluggish pause)
             if p < 0.5 - (0.5 / float(n + 1)):
                 gain = 1.0 - smootherstep(p / 0.5)

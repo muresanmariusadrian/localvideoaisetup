@@ -145,7 +145,31 @@ By default, `--output` automatically exports directly to **`D:\SonyCamera\Editat
 
 ---
 
-## 7. GitHub Repository & Maintenance
+## 7. Alexandra Instagram Brand Preset (`@alexandra.maria.muresan` — Saved Default for Alexandra Reels)
+
+Whenever creating or editing Instagram Reels or Cover Photos for **Alexandra**, apply these saved brand standards automatically:
+1. **Spoken Subtitles (Regular Speech)**:
+   - Style: `"subtitle_style": "clean_minimal"` (no box, soft feathered drop shadow)
+   - Font: `"subtitle_font": "segoe"` (matches iPhone/Instagram Clean sans-serif Regular; full Romanian diacritics `ă â î ș ț`)
+   - Color: `"subtitle_color": "#FFFFFF"`
+   - Size & Position: `"subtitle_size": 46`, `"subtitle_y_pct": 57` (upper chest level, closer to head, right over dark torso for maximum legibility)
+   - Line Format: **Always 1 single line (`"max_lines": 1`), max 3–4 words per cue** when Alexandra is speaking.
+2. **Off-Camera Interviewer Questions (Top Drop-Down Header + Mechanical Keyboard SFX)**:
+   - Mute the off-camera question voice using `"audio_mutes": [{"start_sec": ..., "end_sec": ..., "fade_sec": 0.08}]`
+   - Add real recorded Cherry MX Blue mechanical keyboard typing SFX (`D:\VideoAIEditingLocal\models\sfx\mechanical_keyboard_real.wav`) synced to the question using `"sfx_events": [{"type": "mechanical_keyboard", "start_sec": ..., "duration_sec": ..., "source_offset_sec": ..., "volume": 0.72}]`
+   - Style the question cue with big editorial serif sliding down from the top of the screen:
+     `"font": "georgia"`, `"size": 84` (`84–86`), `"color": "#FFFFFF"`, `"y_pct": 19–21`, `"animation": "typewriter_drop"` (zero-jitter character-by-character typing with cursor + gentle drop from top, synced to `type_duration_sec`)
+3. **Cinema Transitions for Seated Talking-Head Reels**:
+   - Opening/Closing: `"fade_in_sec": 0.9`, `"fade_out_sec": 1.1`
+   - Between cuts: Silky S-curve `"dip_to_black"` (`0.56s–0.72s`) paired with subtle lossless 4K `crop_scale` steps (`1.0×` / `1.12×` / `1.18×` / `1.04×`) so there is zero double-head ghosting.
+4. **Cover Photo Template (Black + Deep Forest Green Banners)**:
+   - Reusable generator: `D:\VideoAIEditingLocal\tools\generate_alexandra_cover.py`
+   - Top banner: Solid Black (`#0E0E0E`), tilted `+3°` counter-clockwise, white `Segoe UI` Regular
+   - Bottom banner: Deep Forest Green (`#144D2E`), straight, 1–2 lines white `Segoe UI` Regular, placed at `y_pct: 74%` (inside Instagram's `3:4` / `4:5` feed-grid safe zone)
+
+---
+
+## 8. GitHub Repository & Maintenance
 
 - **Remote**: `https://github.com/muresanmariusadrian/localvideoaisetup` (branch `main`, local `http.sslBackend = openssl`).
 - **Strictly Ignored (`.gitignore`)**: `inputs/`, `exports/`, `models/`, `projects/`, media binaries, and `__pycache__/`. Never commit personal media.
