@@ -1385,9 +1385,19 @@ def cmd_render(args):
                 if os.path.exists(video_target_path) and video_target_path != args.output:
                     os.replace(video_target_path, args.output)
 
+    out_abs = os.path.abspath(args.output)
+    out_stem = os.path.splitext(os.path.basename(out_abs))[0]
+    is_default_export_dir = (
+        os.path.normcase(os.path.dirname(out_abs)) == os.path.normcase(os.path.abspath(DEFAULT_EXPORT_DIR))
+    )
+
     srt_export_path = None
     if subtitle_cues and not is_slice:
-        srt_export_path = os.path.splitext(args.output)[0] + ".ro.srt"
+        if is_default_export_dir:
+            os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
+            srt_export_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}.ro.srt")
+        else:
+            srt_export_path = os.path.splitext(args.output)[0] + ".ro.srt"
         write_srt_file(subtitle_cues, srt_export_path)
 
     cover_path = None
@@ -1406,9 +1416,7 @@ def cmd_render(args):
     avg_cpu_pct = round(min(100.0, (t_render_cpu / max(t_render_wall * logical_cores, 1e-6)) * 100.0), 1)
 
     _emit_progress("validate", 94, "Running quality check & generating contact sheet...")
-    out_abs = os.path.abspath(args.output)
-    out_stem = os.path.splitext(os.path.basename(out_abs))[0]
-    if os.path.normcase(os.path.dirname(out_abs)) == os.path.normcase(os.path.abspath(DEFAULT_EXPORT_DIR)):
+    if is_default_export_dir:
         os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
         val_json_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}_validation.json")
     else:

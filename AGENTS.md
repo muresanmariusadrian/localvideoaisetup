@@ -133,7 +133,7 @@ Create a declarative `.json` timeline file (see `.agents/skills/local-ai-video-s
 ```powershell
 C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py render --timeline "D:\VideoAIEditingLocal\projects\<name>.json"
 ```
-By default, `--output` automatically exports directly to **`D:\SonyCamera\EditateVideo\<name>.mp4`** while keeping validation reports and contact sheets (`*_validation_contact_sheet.jpg`) in `D:\VideoAIEditingLocal\exports\` so `D:\SonyCamera\EditateVideo\` stays 100% clean with only final `.mp4` videos.
+By default, `--output` automatically exports directly to **`D:\SonyCamera\EditateVideo\<name>.mp4`** while keeping validation reports, contact sheets (`*_validation_contact_sheet.jpg`), and subtitle sidecars (`*.ro.srt`) in `D:\VideoAIEditingLocal\exports\` so `D:\SonyCamera\EditateVideo\` stays 100% clean with only ready-to-post videos (and VLC never double-renders burned-in subtitles).
 
 ### Step 4 — Visual Validation & Self-Correction Loop (MANDATORY)
 1. Read the `validation` JSON output and confirm `"passed": true` and `"black_frames_count": 0`.
