@@ -507,8 +507,13 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
     norm_fps = native_fps if speed_ramp_cfg else target_fps
     norm_speed = 1.0 if speed_ramp_cfg else speed_factor
 
+    # True 4K lossless crop in FFmpeg whenever static crop_scale > 1.0 (zero double-scaling);
+    # dynamic eased_zoom continues to run per-frame in Python using absolute from_scale/to_scale.
+    ffmpeg_crop_scale = crop_scale if (fit_mode == "smart_crop" and crop_scale > 1.002 and not eased_zoom_cfg) else 1.0
+    post_crop_scale = 1.0 if ffmpeg_crop_scale > 1.002 else crop_scale
+
     norm_name = hashlib.md5(
-        f"{os.path.abspath(path)}_{mtime}_{start_sec}_{duration_sec}_{norm_speed}_{target_w}x{target_h}_{norm_fps}_{fit_mode}_{focus_xy}_v2".encode()
+        f"{os.path.abspath(path)}_{mtime}_{start_sec}_{duration_sec}_{norm_speed}_{target_w}x{target_h}_{norm_fps}_{fit_mode}_{focus_xy}_{ffmpeg_crop_scale:.3f}_v3".encode()
     ).hexdigest()[:14]
     norm_path = os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
     normalize_video_clip(
@@ -523,6 +528,7 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
         fit_mode=fit_mode,
         focus_xy=focus_xy,
         encoder=encoder,
+        crop_scale=ffmpeg_crop_scale,
     )
     cap_probe = cv2.VideoCapture(norm_path)
     src_v_frames = max(int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
@@ -533,13 +539,13 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
     clip_focus_xy = focus_xy if (isinstance(focus_xy, (list, tuple)) and len(focus_xy) == 2) else (meta.get("auto_focus_xy") or (0.5, 0.42))
 
     def _post_process_frame(frame, out_idx, title_plate):
-        if crop_scale > 1.002 or eased_zoom_cfg:
+        if post_crop_scale > 1.002 or eased_zoom_cfg:
             frame = apply_eased_zoom_frame(
                 frame,
                 out_idx,
                 total_v_frames,
                 eased_zoom_cfg,
-                crop_scale=crop_scale,
+                crop_scale=post_crop_scale,
                 default_focus_xy=clip_focus_xy,
             )
         if video_effect and video_effect not in ("none", "static", "parallax_push"):

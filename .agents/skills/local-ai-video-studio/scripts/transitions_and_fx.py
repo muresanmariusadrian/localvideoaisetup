@@ -383,7 +383,7 @@ def has_active_color_adjust(adjust_cfg):
     """Returns True if any color/tone adjustment slider is non-zero."""
     if not isinstance(adjust_cfg, dict):
         return False
-    for k in ("brightness", "contrast", "saturation", "highlights", "shadows", "clarity", "denoise", "dehaze"):
+    for k in ("brightness", "contrast", "saturation", "highlights", "shadows", "clarity", "denoise", "dehaze", "temperature", "tint", "sharpen"):
         if abs(float(adjust_cfg.get(k, 0.0) or 0.0)) >= 0.5:
             return True
     return False
@@ -445,12 +445,34 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
     clarity = float(adjust_cfg.get("clarity", 0.0) or 0.0)
     denoise = float(adjust_cfg.get("denoise", 0.0) or 0.0)
     dehaze = float(adjust_cfg.get("dehaze", 0.0) or 0.0)
+    temperature = float(adjust_cfg.get("temperature", 0.0) or 0.0)
+    tint = float(adjust_cfg.get("tint", 0.0) or 0.0)
+    sharpen = float(adjust_cfg.get("sharpen", 0.0) or 0.0)
 
     out = frame_bgr
 
     # 1. Optional Dehaze (runs before tone curve so user's contrast/shadows stay predictable)
     if dehaze >= 0.5:
         out = _apply_fast_dehaze(out, dehaze)
+
+    # 1b. Optional White Balance (Temperature: -100 cool/blue .. +100 warm/amber; Tint: -100 green .. +100 magenta)
+    if abs(temperature) >= 0.5 or abs(tint) >= 0.5:
+        wb_key = ("wb", round(temperature, 1), round(tint, 1))
+        if wb_key not in _PRESET_LUT_CACHE:
+            x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+            # Smooth midtone-weighted curve preserves pure blacks (0) and pure whites (255)
+            t_n = float(np.clip(temperature, -100.0, 100.0)) / 100.0
+            g_n = float(np.clip(tint, -100.0, 100.0)) / 100.0
+            r_gamma = 1.0 - 0.18 * t_n - 0.08 * g_n
+            g_gamma = 1.0 + 0.14 * g_n
+            b_gamma = 1.0 + 0.22 * t_n - 0.08 * g_n
+            lut_r = np.clip(np.round(np.power(x, max(0.55, r_gamma)) * 255.0), 0, 255).astype(np.uint8)
+            lut_g = np.clip(np.round(np.power(x, max(0.55, g_gamma)) * 255.0), 0, 255).astype(np.uint8)
+            lut_b = np.clip(np.round(np.power(x, max(0.55, b_gamma)) * 255.0), 0, 255).astype(np.uint8)
+            _PRESET_LUT_CACHE[wb_key] = (lut_b, lut_g, lut_r)
+        lut_b, lut_g, lut_r = _PRESET_LUT_CACHE[wb_key]
+        b_ch, g_ch, r_ch = cv2.split(out)
+        out = cv2.merge([cv2.LUT(b_ch, lut_b), cv2.LUT(g_ch, lut_g), cv2.LUT(r_ch, lut_r)])
 
     need_ycrcb = (
         abs(brightness) >= 0.5
@@ -460,6 +482,7 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
         or abs(shadows) >= 0.5
         or abs(clarity) >= 0.5
         or denoise >= 0.5
+        or sharpen >= 0.5
     )
     if not need_ycrcb:
         return out
@@ -480,10 +503,13 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
         cb_dn = cv2.resize(cb_sm, (w, h), interpolation=cv2.INTER_LINEAR)
         cr_ch = cv2.addWeighted(cr_dn, min(0.85, 0.35 + dn * 0.50), cr_ch, 1.0 - min(0.85, 0.35 + dn * 0.50), 0)
         cb_ch = cv2.addWeighted(cb_dn, min(0.85, 0.35 + dn * 0.50), cb_ch, 1.0 - min(0.85, 0.35 + dn * 0.50), 0)
-        # Edge-preserving luma denoise (small d=5 keeps eyelashes/edges sharp)
-        y_dn = cv2.bilateralFilter(y_ch, d=5, sigmaColor=10.0 + dn * 32.0, sigmaSpace=5.0)
-        luma_alpha = min(0.75, dn * 0.70)
-        y_ch = cv2.addWeighted(y_dn, luma_alpha, y_ch, 1.0 - luma_alpha, 0)
+        # Preserve 100% of native 4K optical luma sharpness for denoise <= 50 (chroma-only);
+        # only apply light luma bilateral smoothing when denoise > 50 (extreme low-light ISO).
+        if denoise > 50.0:
+            dn_l = (denoise - 50.0) / 50.0
+            y_dn = cv2.bilateralFilter(y_ch, d=5, sigmaColor=10.0 + dn_l * 24.0, sigmaSpace=5.0)
+            luma_alpha = min(0.55, dn_l * 0.55)
+            y_ch = cv2.addWeighted(y_dn, luma_alpha, y_ch, 1.0 - luma_alpha, 0)
 
     # 3. Single-pass cached LUTs for Brightness, Contrast, Highlights, Shadows & Saturation
     need_tone_lut = (
@@ -522,6 +548,12 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
         out_y += delta
         np.clip(out_y, 0, 255, out=out_y)
         y_ch = out_y.astype(np.uint8)
+
+    # 5. Optional subtle optical micro-sharpen on Y only (0..100 -> 0..0.40 unsharp amount, zero color fringing)
+    if sharpen >= 0.5:
+        sh_amt = float(np.clip(sharpen, 0.0, 100.0)) / 100.0 * 0.40
+        y_blur_sh = cv2.GaussianBlur(y_ch, (0, 0), sigmaX=0.85)
+        y_ch = cv2.addWeighted(y_ch, 1.0 + sh_amt, y_blur_sh, -sh_amt, 0)
 
     return cv2.cvtColor(cv2.merge([y_ch, cr_ch, cb_ch]), cv2.COLOR_YCrCb2BGR)
 
@@ -1225,9 +1257,9 @@ def _warp_subpixel_zoom(frame_bgr, scale, focus_xy=(0.5, 0.42), blur_strength=0.
     fy = float(np.clip(float(focus_xy[1]), 0.10, 0.90))
     cx = fx * w
     cy = fy * h
-    # Keep crop strictly inside frame bounds so zero black edges ever appear
-    tx = (1.0 - scale) * cx
-    ty = (1.0 - scale) * cy
+    # Center focus_xy toward frame center (w/2, h/2), clamped strictly inside bounds so zero black edges appear
+    tx = (w * 0.5) - (scale * cx)
+    ty = (h * 0.5) - (scale * cy)
     min_tx = w * (1.0 - scale)
     min_ty = h * (1.0 - scale)
     tx = float(np.clip(tx, min_tx, 0.0))

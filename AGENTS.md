@@ -152,16 +152,17 @@ Whenever creating or editing Instagram Reels or Cover Photos for **Alexandra**, 
    - Style: `"subtitle_style": "clean_minimal"` (no box, soft feathered drop shadow)
    - Font: `"subtitle_font": "segoe"` (matches iPhone/Instagram Clean sans-serif Regular; full Romanian diacritics `ă â î ș ț`)
    - Color: `"subtitle_color": "#FFFFFF"`
-   - Size & Position: `"subtitle_size": 46`, `"subtitle_y_pct": 57` (upper chest level, closer to head, right over dark torso for maximum legibility)
+   - Size & Position: `"subtitle_size": 46`, `"subtitle_y_pct": 49–57` (anchored squarely over the widest dark upper-chest area right below her neck/mic and clear of gesturing hands; use `49` when zoomed `1.16×+`, `57` on wider `1.0×` framing)
    - Line Format: **Always 1 single line (`"max_lines": 1`), max 3–4 words per cue** when Alexandra is speaking.
 2. **Off-Camera Interviewer Questions (Top Drop-Down Header + Mechanical Keyboard SFX)**:
    - Mute the off-camera question voice using `"audio_mutes": [{"start_sec": ..., "end_sec": ..., "fade_sec": 0.08}]`
    - Add real recorded Cherry MX Blue mechanical keyboard typing SFX (`D:\VideoAIEditingLocal\models\sfx\mechanical_keyboard_real.wav`) synced to the question using `"sfx_events": [{"type": "mechanical_keyboard", "start_sec": ..., "duration_sec": ..., "source_offset_sec": ..., "volume": 0.72}]`
    - Style the question cue with big editorial serif sliding down from the top of the screen:
      `"font": "georgia"`, `"size": 84` (`84–86`), `"color": "#FFFFFF"`, `"y_pct": 19–21`, `"animation": "typewriter_drop"` (zero-jitter character-by-character typing with cursor + gentle drop from top, synced to `type_duration_sec`)
-3. **Cinema Transitions for Seated Talking-Head Reels**:
-   - Opening/Closing: `"fade_in_sec": 0.9`, `"fade_out_sec": 1.1`
-   - Between cuts: Silky S-curve `"dip_to_black"` (`0.56s–0.72s`) paired with subtle lossless 4K `crop_scale` steps (`1.0×` / `1.12×` / `1.18×` / `1.04×`) so there is zero double-head ghosting.
+3. **Cinema Transitions, Pacing & True-4K Optical Quality for Seated Talking-Head Reels**:
+   - **Tight Pacing**: Prefer instant opening (`"fade_in_sec": 0.0`, `~0.22s` clean lead-in before first word), snappy `"dip_to_black"` (`0.32s`, `~0.22s` silence buffer on each side) between cuts, and a bold `"focus_rack"` (`0.36s`) + `"eased_zoom"` pull-back for the outro entry, ending with a clean `"fade_out_sec": 0.65`.
+   - **True-4K Lossless Centering**: Static `crop_scale` (`1.12×–1.30×`) crops natively in 4K via FFmpeg before a single Lanczos downscale to 1080p (`CRF 11` intermediate cache) with `focus_xy` centered to frame center `(w/2, h/2)` — zero double-scaling.
+   - **Artificial-Light / Indoor Color & Sharpness Policy**: Never overprocess or blur luma detail. Keep `denoise` `<= 50` (strictly **chroma-only** to strip indoor ISO color speckles without touching eyes/eyelashes), tame wall highlights (`highlights: -24..-30`), gently lift shadows (`shadows: 10..14`), neutralize tungsten cast softly (`temperature: -16..-18`, `tint: -6..-8`), and optionally add subtle luma-only optical `"sharpen": 40–45`.
 4. **Cover Photo Template (Black + Deep Forest Green Banners)**:
    - Reusable generator: `D:\VideoAIEditingLocal\tools\generate_alexandra_cover.py`
    - Top banner: Solid Black (`#0E0E0E`), tilted `+3°` counter-clockwise, white `Segoe UI` Regular

@@ -11,7 +11,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> --output "D:\Sony
 | `encoder` | string | `"libx264"` | `"libx264"` (default) or `"h264_amf"` (fast AMD GPU preview) |
 | `crf` / `preset` | int/str | `15` / `"slow"` | Inherited from `export_quality` (`15`/`"slow"` for `master_max`; `17`/`"medium"` for `instagram_max`) |
 | `color_grade` | string | `"none"` | Keep `"none"` for pure S-Cinetone (or preset name) |
-| `color_adjust` | object | `{}` | `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); optional `denoise`, `dehaze` (`0..100`) |
+| `color_adjust` | object | `{}` | `temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); `denoise` (`1..50` chroma-only, `>50` adds light luma), `sharpen` (`0..100` luma-only optical micro-sharpen), `dehaze` (`0..100`) |
 | `subtitle_style` | string | `"clean_minimal"` | `"clean_minimal"` (no box, soft shadow), `"instagram_clean"`, `"reel_karaoke"`, `"cinema_yellow"` |
 | `subtitle_y_pct` | float | `74` | Exact vertical placement `%` from top (`12..88`; `74` = IG Reels safe zone) |
 | `subtitle_font` | string | `"bahnschrift"` | `"bahnschrift"`, `"segoe"`, `"georgia"`, `"calibri"`, `"candara"`, `"arial"` (all support `ă â î ș ț`) |
@@ -32,7 +32,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> --output "D:\Sony
 | `duration_sec` | float | full | Trimmed source duration (seconds) |
 | `speed` | float | `1.0` | `0.5` on 50fps clip → true optical 25fps slow-motion |
 | `speed_ramp` | str/array | *(none)* | Smooth S-curve speed ramp (`"snap_in"`, `"snap_out"`, `"ramp_mid"`, or `[{"at_pct":0.0,"speed":1.0},{"at_pct":0.5,"speed":2.5},{"at_pct":0.8,"speed":0.5}]`) with 180° burst motion blur |
-| `crop_scale` | float | `1.0` | Lossless 4K focal-length framing (`1.0` Wide, `1.28` Medium, `1.40` Close-Up) for multi-camera Hard Cuts |
+| `crop_scale` | float | `1.0` | True 4K lossless focal-length crop in FFmpeg (`flags=lanczos`, `CRF 11` cache) centered on `focus_xy` (`1.0` Wide, `1.16` Centered, `1.28` Medium, `1.40` Close-Up) |
 | `eased_zoom` | str/obj | *(none)* | MKBHD-style smooth sub-pixel eased zoom + 180° motion blur: `"push_in"`, `"pull_out"`, `"snap_in"`, or `{"from_scale":1.0,"to_scale":1.18,"ease":"in_out","motion_blur":true}` |
 | `volume` / `mute` | float/bool | `1.0` / `false` | Clip audio gain (`0.0..1.5`) |
 | `fit_mode` | string | `"smart_crop"` | `"smart_crop"`, `"blur_pad"`, `"contain"` |

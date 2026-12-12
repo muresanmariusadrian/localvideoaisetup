@@ -30,7 +30,7 @@ Token-lean, AI-first local video editing pipeline on **AMD Ryzen AI 7 350 + Rade
    ```
 2. **Write Minimal Timeline JSON** → `D:\VideoAIEditingLocal\projects\<name>.json` (see [references/timeline_schema.md](references/timeline_schema.md)):
    - Cut unwanted parts by splitting one source into multiple `clips[]` entries with `start_sec` + `duration_sec`.
-   - Keep `color_grade: "none"` for pure S-Cinetone; tune `color_adjust` (`brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity`, optional `denoise`, `dehaze`).
+   - Keep `color_grade: "none"` for pure S-Cinetone; tune `color_adjust` (`temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity`, chroma-only `denoise` `<= 50`, optional luma-only `sharpen`, `dehaze`).
    - Adjust subtitles via `subtitle_style`, `subtitle_y_pct` (`12..88`), `subtitle_font`, `subtitle_color`, `subtitle_size`.
 3. **Render Directly to `D:\SonyCamera\EditateVideo\` (Automatic Default)**
    ```powershell
@@ -54,7 +54,7 @@ When editing Sony a6700 `4K 25p 4:2:2 10-bit S-Cinetone` footage into cinematic 
 - **Clean `EditateVideo\` Folder**: Write temporary QC contact sheets/reports to `D:\VideoAIEditingLocal\exports\` or scratch — keep `D:\SonyCamera\EditateVideo\` clean with only the final approved `.mp4` exports (and final branded cover `.jpg` when requested).
 
 ## Alexandra Instagram Brand Preset (Saved Default for Alexandra Reels)
-- **Spoken Subtitles**: `subtitle_style: "clean_minimal"`, `subtitle_font: "segoe"`, `subtitle_size: 46`, `subtitle_color: "#FFFFFF"`, `subtitle_y_pct: 57` (upper chest level, closer to head), **always 1 single line (`max_lines: 1`, max 3–4 words per cue)** (matches iPhone/IG Clean Regular).
+- **Spoken Subtitles**: `subtitle_style: "clean_minimal"`, `subtitle_font: "segoe"`, `subtitle_size: 46`, `subtitle_color: "#FFFFFF"`, `subtitle_y_pct: 49–57` (wide dark upper-chest area right below neck/mic; `49` on `1.16×+` zoomed framing, `57` on `1.0×`), **always 1 single line (`max_lines: 1`, max 3–4 words per cue)** (matches iPhone/IG Clean Regular).
 - **Off-Camera Questions**: Mute interviewer voice via `audio_mutes`, add real Cherry MX Blue keyboard recording (`models/sfx/mechanical_keyboard_real.wav`) via `sfx_events` (`type: "mechanical_keyboard"`, `volume: 0.72`), and render question cue with `font: "georgia"`, `size: 84`, `color: "#FFFFFF"`, `y_pct: 20`, `animation: "typewriter_drop"` (zero-jitter character-by-character typing with cursor + gentle drop from top).
-- **Seated Talking-Head Transitions**: `fade_in_sec: 0.9`, `fade_out_sec: 1.1`, and `dip_to_black` (`0.56–0.72s`) between focal-length cuts (`1.0× → 1.12× → 1.18× → 1.04×`) for zero ghosting.
+- **Seated Talking-Head Pacing, True-4K Centering & Artificial-Light Grade**: Prefer instant non-black start (`fade_in_sec: 0.0`), snappy `dip_to_black` (`0.32s`) between native 4K-cropped focal-length steps (`1.16×–1.30×`, `focus_xy` centered), bold `focus_rack` (`0.36s`) + `eased_zoom` pull-back into the outro, and `fade_out_sec: 0.65`. Keep `denoise <= 50` (chroma-only, zero luma blur) + subtle luma-only `sharpen: 40–45`, taming highlights (`-24..-30`) and lifting shadows (`+10..14`) without overprocessing.
 - **Branded Cover Photo**: Run `tools/generate_alexandra_cover.py --input <video> --timestamp <sec> --output <jpg> --top-text "<Black Tilted +3°>" --bottom-lines "<Green Line 1>" "<Green Line 2>"` (Black `#0E0E0E` + Deep Forest Green `#144D2E` at `y=74%` IG grid safe zone).

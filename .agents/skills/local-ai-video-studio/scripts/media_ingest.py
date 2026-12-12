@@ -275,6 +275,7 @@ def normalize_video_clip(
     fit_mode="smart_crop",
     focus_xy=None,
     encoder="h264_amf",
+    crop_scale=1.0,
 ):
     """Normalizes any video clip (iPhone 15/17 .MOV HDR/Dolby Vision, OnePlus 13 .MP4 4K/60/120fps VFR)
     to constant-framerate (CFR) Rec.709 SDR at (target_w, target_h) and target_fps, honoring focus_xy."""
@@ -323,10 +324,22 @@ def normalize_video_clip(
             fx, fy = float(fxy[0]), float(fxy[1])
         fx = np.clip(fx, 0.0, 1.0)
         fy = np.clip(fy, 0.0, 1.0)
-        vf_parts.append(
-            f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
-            f"crop={target_w}:{target_h}:clip((iw-{target_w})*{fx:.3f}\\,0\\,iw-{target_w}):clip((ih-{target_h})*{fy:.3f}\\,0\\,ih-{target_h})"
-        )
+        c_sc = float(np.clip(float(crop_scale or 1.0), 1.0, 2.2))
+        if c_sc > 1.002:
+            # True 4K lossless crop FIRST centered on focus_xy, then single Lanczos downscale to target_w x target_h
+            inv = 1.0 / c_sc
+            vf_parts.append(
+                f"crop=trunc(iw*{inv:.6f}/2)*2:trunc(ih*{inv:.6f}/2)*2:"
+                f"clip(iw*{fx:.4f}-iw*{inv*0.5:.6f}\\,0\\,iw-trunc(iw*{inv:.6f}/2)*2):"
+                f"clip(ih*{fy:.4f}-ih*{inv*0.5:.6f}\\,0\\,ih-trunc(ih*{inv:.6f}/2)*2),"
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={target_w}:{target_h}:clip((iw-{target_w})*{fx:.3f}\\,0\\,iw-{target_w}):clip((ih-{target_h})*{fy:.3f}\\,0\\,ih-{target_h})"
+            )
+        else:
+            vf_parts.append(
+                f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+                f"crop={target_w}:{target_h}:clip((iw-{target_w})*{fx:.3f}\\,0\\,iw-{target_w}):clip((ih-{target_h})*{fy:.3f}\\,0\\,ih-{target_h})"
+            )
 
     # 4. HDR (iPhone Dolby Vision / HLG / HDR10) -> Rec.709 SDR highlight-safe normalization
     if meta.get("is_hdr"):
@@ -348,15 +361,15 @@ def normalize_video_clip(
                 "-c:v", "h264_amf",
                 "-quality", "quality",
                 "-rc", "cqp",
-                "-qp_i", "17",
-                "-qp_p", "17",
+                "-qp_i", "13",
+                "-qp_p", "13",
                 "-pix_fmt", "yuv420p",
             ]
         else:
             c += [
                 "-c:v", "libx264",
                 "-preset", "fast",
-                "-crf", "16",
+                "-crf", "11",
                 "-pix_fmt", "yuv420p",
             ]
         if meta.get("has_audio") and 0.5 <= speed_factor <= 2.0:
