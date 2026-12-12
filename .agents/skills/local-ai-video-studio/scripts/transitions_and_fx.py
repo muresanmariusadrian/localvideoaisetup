@@ -761,6 +761,7 @@ SUBTITLE_FONTS = {
     "segoe": r"C:\Windows\Fonts\segoeui.ttf",
     "segoe_bold": r"C:\Windows\Fonts\segoeuib.ttf",
     "georgia": r"C:\Windows\Fonts\georgia.ttf",
+    "georgia_bold": r"C:\Windows\Fonts\georgiab.ttf",
     "calibri": r"C:\Windows\Fonts\calibri.ttf",
     "candara": r"C:\Windows\Fonts\Candara.ttf",
     "arial": r"C:\Windows\Fonts\arial.ttf",
@@ -848,18 +849,27 @@ def build_subtitle_plate(
     font_ed_bold = _load_studio_font(font_size, bold=True, family="serif") if is_ed_sub else font
     custom_rgba = _parse_hex_rgba(color_key, fallback=None) if color_key else None
 
-    words_raw = clean_text.split()
     is_tall_reel = (h / float(max(w, 1))) >= 1.5
-    if ml_val == 1:
-        max_chars = 999
-        max_lines = 1
-    elif base_px >= 70 and is_tall_reel:
-        max_chars = 19
-        max_lines = ml_val if ml_val else 3
+    if "\n" in clean_text:
+        lines = []
+        w_idx = 0
+        for raw_ln in clean_text.splitlines():
+            ln_words = raw_ln.strip().split()
+            if ln_words:
+                lines.append([(w_idx + i, w_s) for i, w_s in enumerate(ln_words)])
+                w_idx += len(ln_words)
     else:
-        max_chars = 24 if is_tall_reel else (30 if w <= h else 42)
-        max_lines = ml_val if ml_val else 2
-    lines = _wrap_subtitle_words(words_raw, max_chars_per_line=max_chars, max_lines=max_lines)
+        words_raw = clean_text.split()
+        if ml_val == 1:
+            max_chars = 999
+            max_lines = 1
+        elif base_px >= 70 and is_tall_reel:
+            max_chars = 19
+            max_lines = ml_val if ml_val else 3
+        else:
+            max_chars = 24 if is_tall_reel else (30 if w <= h else 42)
+            max_lines = ml_val if ml_val else 2
+        lines = _wrap_subtitle_words(words_raw, max_chars_per_line=max_chars, max_lines=max_lines)
     if not lines:
         return None
 
@@ -932,6 +942,7 @@ def build_subtitle_plate(
     cur_y = y0 + pad_y
     rem_chars = rc_val
     cursor_drawn = False
+    clean_min_items = [] if style == "clean_minimal" else None
 
     for line_idx, (ln, lw, lh, y_off) in enumerate(line_metrics):
         cur_x = (w - lw) // 2
@@ -956,23 +967,8 @@ def build_subtitle_plate(
                     rem_chars -= len(ln_str) + 1
                     if rem_chars <= 0 or line_idx == len(line_metrics) - 1:
                         draw_cursor_here = sc_val and (not cursor_drawn)
-            # Soft feathered shadow layer (zero box, zero harsh cartoon stroke)
-            sh_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-            sh_draw = ImageDraw.Draw(sh_layer)
-            sh_off = max(int(round(3 * scale_ref)), 2)
-            sh_draw.text((cur_x, draw_y + sh_off), ln_str, font=font, fill=(0, 0, 0, 210))
-            sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(int(round(7 * scale_ref)), 3)))
-            pil_rgba = Image.alpha_composite(pil_rgba, sh_layer)
-            draw = ImageDraw.Draw(pil_rgba)
-            txt_col = (custom_rgba or (250, 249, 246, 255))
-            draw.text((cur_x, draw_y), ln_str, font=font, fill=txt_col)
+            clean_min_items.append((cur_x, draw_y, cur_y, lh, ln_str, draw_cursor_here))
             if draw_cursor_here:
-                p_bb = draw.textbbox((cur_x, draw_y), ln_str, font=font) if ln_str else (cur_x, cur_y, cur_x, cur_y + lh)
-                cx_bar = p_bb[2] + max(int(round(5 * scale_ref)), 3)
-                cw_bar = max(int(round(4 * scale_ref)), 2)
-                cy0_bar = cur_y + int(round(lh * 0.06))
-                cy1_bar = cur_y + int(round(lh * 0.96))
-                draw.rectangle([cx_bar, cy0_bar, cx_bar + cw_bar, cy1_bar], fill=txt_col)
                 cursor_drawn = True
         elif style == "minimal_outline":
             ln_str = " ".join(w_str for _, w_str in ln)
@@ -1015,6 +1011,26 @@ def build_subtitle_plate(
 
         cur_y += lh + line_gap
 
+    if clean_min_items:
+        sh_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        sh_draw = ImageDraw.Draw(sh_layer)
+        sh_off = max(int(round(3 * scale_ref)), 2)
+        for cur_x, draw_y, _, _, ln_str, _ in clean_min_items:
+            sh_draw.text((cur_x, draw_y + sh_off), ln_str, font=font, fill=(0, 0, 0, 210))
+        sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(int(round(7 * scale_ref)), 3)))
+        pil_rgba = Image.alpha_composite(pil_rgba, sh_layer)
+        draw = ImageDraw.Draw(pil_rgba)
+        txt_col = (custom_rgba or (250, 249, 246, 255))
+        for cur_x, draw_y, item_cur_y, lh, ln_str, draw_cursor_here in clean_min_items:
+            draw.text((cur_x, draw_y), ln_str, font=font, fill=txt_col)
+            if draw_cursor_here:
+                p_bb = draw.textbbox((cur_x, draw_y), ln_str, font=font) if ln_str else (cur_x, item_cur_y, cur_x, item_cur_y + lh)
+                cx_bar = p_bb[2] + max(int(round(5 * scale_ref)), 3)
+                cw_bar = max(int(round(4 * scale_ref)), 2)
+                cy0_bar = item_cur_y + int(round(lh * 0.06))
+                cy1_bar = item_cur_y + int(round(lh * 0.96))
+                draw.rectangle([cx_bar, cy0_bar, cx_bar + cw_bar, cy1_bar], fill=txt_col)
+
     rgba = np.array(pil_rgba)
     bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR)
     alpha_f = rgba[:, :, 3].astype(np.float32) / 255.0
@@ -1049,6 +1065,19 @@ def detect_face_center_norm(frame_bgr, fallback_xy=(0.5, 0.38)):
     except Exception:
         pass
     return (float(fallback_xy[0]), float(fallback_xy[1]))
+
+
+def radial_blur(img, strength=0.08, steps=7):
+    """Applies radial zoom blur around center (subtle 180-deg motion blur during eased_zoom ramps)."""
+    if strength <= 0.002:
+        return img
+    h, w = img.shape[:2]
+    acc = np.zeros((h, w, 3), dtype=np.uint16)
+    for s in range(steps):
+        z = 1.0 + strength * (s / float(steps))
+        M = np.array([[z, 0, (w / 2.0) * (1 - z)], [0, z, (h / 2.0) * (1 - z)]], dtype=np.float32)
+        acc += cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101).astype(np.uint16)
+    return (acc // steps).astype(np.uint8)
 
 
 def _warp_subpixel_zoom(frame_bgr, scale, focus_xy=(0.5, 0.42), blur_strength=0.0):
@@ -1101,6 +1130,11 @@ def apply_zoom_moments(frame_bgr, t_sec, zoom_moments, default_focus_xy=(0.5, 0.
     vel = 0.0
     if mode == "cut":
         cur_scale = target_scale
+    elif mode == "push_in":
+        u = np.clip((t_sec - s0) / max(s1 - s0, 1e-3), 0.0, 1.0)
+        p = smootherstep(u)
+        vel = (30.0 * (u ** 2) * ((1.0 - u) ** 2)) * (target_scale - 1.0) / max(s1 - s0, 0.15)
+        cur_scale = 1.0 + (target_scale - 1.0) * p
     else:
         req_ramp = float(active.get("ramp_sec", 0.42))
         ramp = min(req_ramp, (s1 - s0) * 0.45)
@@ -1261,100 +1295,106 @@ def composite_subtitle_on_frame(
     if not subtitle_cues:
         return frame_bgr
 
-    active_cue = None
-    for cue in subtitle_cues:
-        if cue["start_sec"] <= t_sec <= cue["end_sec"]:
-            active_cue = cue
-            break
-    if active_cue is None:
+    active_cues = [cue for cue in subtitle_cues if cue["start_sec"] <= t_sec <= cue["end_sec"]]
+    if not active_cues:
         return frame_bgr
 
-    text = active_cue.get("text", "")
-    if not text:
-        return frame_bgr
+    out_frame = frame_bgr
+    h, w = out_frame.shape[:2]
+    for active_cue in active_cues:
+        text = active_cue.get("text", "")
+        if not text:
+            continue
 
-    style = str(active_cue.get("style") or default_style or "clean_minimal").lower().strip()
-    position = str(active_cue.get("position") or default_position or "bottom").lower().strip()
-    y_pct = active_cue.get("y_pct", default_y_pct)
-    font_name = active_cue.get("font", default_font)
-    text_color = active_cue.get("color", default_color)
-    font_size_base = active_cue.get("size", default_size)
-    highlight_words = active_cue.get("highlight_words", None)
-    max_lines_override = active_cue.get("max_lines", default_max_lines)
+        style = str(active_cue.get("style") or default_style or "clean_minimal").lower().strip()
+        position = str(active_cue.get("position") or default_position or "bottom").lower().strip()
+        y_pct = active_cue.get("y_pct", default_y_pct)
+        font_name = active_cue.get("font", default_font)
+        if active_cue.get("bold") and font_name:
+            fk = str(font_name).lower().strip()
+            if f"{fk}_bold" in SUBTITLE_FONTS:
+                font_name = f"{fk}_bold"
+        text_color = active_cue.get("color", default_color)
+        font_size_base = active_cue.get("size", default_size)
+        highlight_words = active_cue.get("highlight_words", None)
+        max_lines_override = active_cue.get("max_lines", default_max_lines)
 
-    # Determine active word index if style is reel_karaoke or tiktok_pop
-    active_word_idx = None
-    words_list = text.split()
-    if style in ("reel_karaoke", "tiktok_pop") and len(words_list) > 1:
-        cue_words = active_cue.get("words")
-        if isinstance(cue_words, list) and len(cue_words) == len(words_list):
-            for wi, w_info in enumerate(cue_words):
-                if float(w_info.get("start_sec", 0.0)) <= t_sec <= float(w_info.get("end_sec", 999.0)) + 0.08:
-                    active_word_idx = wi
-                    break
-        if active_word_idx is None:
-            dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.1)
-            rel_p = np.clip((t_sec - active_cue["start_sec"]) / dur, 0.0, 0.999)
-            active_word_idx = int(rel_p * len(words_list))
+        # Determine active word index if style is reel_karaoke or tiktok_pop
+        active_word_idx = None
+        words_list = text.split()
+        if style in ("reel_karaoke", "tiktok_pop") and len(words_list) > 1:
+            cue_words = active_cue.get("words")
+            if isinstance(cue_words, list) and len(cue_words) == len(words_list):
+                for wi, w_info in enumerate(cue_words):
+                    if float(w_info.get("start_sec", 0.0)) <= t_sec <= float(w_info.get("end_sec", 999.0)) + 0.08:
+                        active_word_idx = wi
+                        break
+            if active_word_idx is None:
+                dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.1)
+                rel_p = np.clip((t_sec - active_cue["start_sec"]) / dur, 0.0, 0.999)
+                active_word_idx = int(rel_p * len(words_list))
 
-    h, w = frame_bgr.shape[:2]
-    dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.15)
-    anim = str(active_cue.get("animation") or "").lower().strip()
-    reveal_chars = None
-    show_cursor = False
-    if anim == "typewriter_drop":
-        elapsed = max(0.0, t_sec - active_cue["start_sec"])
-        type_dur = float(active_cue.get("type_duration_sec", min(dur * 0.72, 1.9)))
-        total_ch = max(len(text), 1)
-        reveal_chars = max(1, min(total_ch, int(round((elapsed / max(type_dur, 0.12)) * total_ch))))
-        show_cursor = (elapsed < type_dur + 0.30) and (elapsed < type_dur or (int(elapsed * 6.0) % 2 == 0))
+        dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.15)
+        anim = str(active_cue.get("animation") or "").lower().strip()
+        reveal_chars = None
+        show_cursor = False
+        if anim == "typewriter_drop":
+            elapsed = max(0.0, t_sec - active_cue["start_sec"])
+            type_dur = float(active_cue.get("type_duration_sec", min(dur * 0.72, 1.9)))
+            total_ch = max(len(text), 1)
+            reveal_chars = max(1, min(total_ch, int(round((elapsed / max(type_dur, 0.12)) * total_ch))))
+            show_cursor = (elapsed < type_dur + 0.30) and (elapsed < type_dur or (int(elapsed * 6.0) % 2 == 0))
 
-    plate = build_subtitle_plate(
-        w,
-        h,
-        text,
-        style=style,
-        position=position,
-        active_word_idx=active_word_idx,
-        highlight_words=highlight_words,
-        y_pct=y_pct,
-        font_name=font_name,
-        text_color=text_color,
-        font_size_base=font_size_base,
-        max_lines_override=max_lines_override,
-        reveal_chars=reveal_chars,
-        show_cursor=show_cursor,
-    )
-    if plate is None:
-        return frame_bgr
+        plate = build_subtitle_plate(
+            w,
+            h,
+            text,
+            style=style,
+            position=position,
+            active_word_idx=active_word_idx,
+            highlight_words=highlight_words,
+            y_pct=y_pct,
+            font_name=font_name,
+            text_color=text_color,
+            font_size_base=font_size_base,
+            max_lines_override=max_lines_override,
+            reveal_chars=reveal_chars,
+            show_cursor=show_cursor,
+        )
+        if plate is None:
+            continue
 
-    s_bgr, s_alpha = plate
-    if anim in ("drop_from_top", "typewriter_drop"):
-        elapsed = t_sec - active_cue["start_sec"]
-        rem = active_cue["end_sec"] - t_sec
-        is_tw = (anim == "typewriter_drop")
-        slide_dur = min(0.50 if is_tw else 0.55, dur * 0.40)
-        fade_in = smootherstep(min(elapsed / (0.16 if is_tw else min(0.32, dur * 0.35)), 1.0))
-        fade_out = smootherstep(min(rem / min(0.26, dur * 0.30), 1.0))
+        s_bgr, s_alpha = plate
+        if anim in ("drop_from_top", "typewriter_drop"):
+            elapsed = t_sec - active_cue["start_sec"]
+            rem = active_cue["end_sec"] - t_sec
+            is_tw = (anim == "typewriter_drop")
+            slide_dur = min(0.50 if is_tw else 0.55, dur * 0.40)
+            fade_in = smootherstep(min(elapsed / (0.16 if is_tw else min(0.32, dur * 0.35)), 1.0))
+            fade_out = smootherstep(min(rem / min(0.26, dur * 0.30), 1.0))
+            vis = float(fade_in * fade_out)
+            if vis <= 0.01:
+                continue
+            slide_p = smootherstep(min(elapsed / max(slide_dur, 0.05), 1.0))
+            dy = -int(round((1.0 - slide_p) * h * (0.14 if is_tw else 0.24)))
+            if dy != 0:
+                M = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, float(dy)]], dtype=np.float32)
+                w_bgr = cv2.warpAffine(s_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+                w_a = cv2.warpAffine(s_alpha, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT) * np.float32(vis)
+                out_frame = fast_blend_bgr(w_bgr, out_frame, w_a)
+            else:
+                out_frame = fast_blend_bgr(s_bgr, out_frame, s_alpha * np.float32(vis))
+            continue
+
+        fade_in = smootherstep(min((t_sec - active_cue["start_sec"]) / min(0.10, dur * 0.25), 1.0))
+        fade_out = smootherstep(min((active_cue["end_sec"] - t_sec) / min(0.10, dur * 0.25), 1.0))
         vis = float(fade_in * fade_out)
         if vis <= 0.01:
-            return frame_bgr
-        slide_p = smootherstep(min(elapsed / max(slide_dur, 0.05), 1.0))
-        dy = -int(round((1.0 - slide_p) * h * (0.14 if is_tw else 0.24)))
-        if dy != 0:
-            M = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, float(dy)]], dtype=np.float32)
-            w_bgr = cv2.warpAffine(s_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-            w_a = cv2.warpAffine(s_alpha, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT) * np.float32(vis)
-            return fast_blend_bgr(w_bgr, frame_bgr, w_a)
-        return fast_blend_bgr(s_bgr, frame_bgr, s_alpha * np.float32(vis))
+            continue
 
-    fade_in = smootherstep(min((t_sec - active_cue["start_sec"]) / min(0.10, dur * 0.25), 1.0))
-    fade_out = smootherstep(min((active_cue["end_sec"] - t_sec) / min(0.10, dur * 0.25), 1.0))
-    vis = float(fade_in * fade_out)
-    if vis <= 0.01:
-        return frame_bgr
+        out_frame = fast_blend_bgr(s_bgr, out_frame, s_alpha * np.float32(vis))
 
-    return fast_blend_bgr(s_bgr, frame_bgr, s_alpha * np.float32(vis))
+    return out_frame
 
 
 def apply_video_frame_motion(frame_bgr, frame_idx, total_frames, effect="none"):
