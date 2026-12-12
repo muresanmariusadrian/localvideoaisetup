@@ -1,0 +1,96 @@
+{
+  "alexandra_reel": {
+    "description": "Alexandra (@alexandra.maria.muresan) seated talking-head 9:16 25fps Reel preset with 1-line clean white subtitles and Georgia typewriter questions + Cherry MX Blue SFX",
+    "resolution": "9:16",
+    "fps": 25,
+    "export_quality": "master_max",
+    "color_grade": "none",
+    "color_adjust": {
+      "temperature": -16,
+      "tint": -6,
+      "brightness": 2,
+      "contrast": 8,
+      "saturation": 2,
+      "highlights": -24,
+      "shadows": 12,
+      "clarity": 6,
+      "denoise": 40,
+      "sharpen": 42
+    },
+    "fade_in_sec": 0.0,
+    "fade_out_sec": 0.65,
+    "enable_transition_sfx": false,
+    "loudnorm": true,
+    "subtitle_style": "clean_minimal",
+    "subtitle_font": "segoe",
+    "subtitle_color": "#FFFFFF",
+    "subtitle_size": 46,
+    "subtitle_y_pct": 55,
+    "subtitle_max_lines": 1,
+    "question_defaults": {
+      "font": "georgia",
+      "size": 84,
+      "color": "#FFFFFF",
+      "y_pct": 20,
+      "animation": "typewriter_drop",
+      "mute_voice": true,
+      "mute_fade_sec": 0.08,
+      "sfx": true,
+      "sfx_type": "mechanical_keyboard",
+      "sfx_volume": 0.72
+    }
+  },
+  "sony_cinema_reel": {
+    "description": "Clean Sony a6700 4K 25p S-Cinetone 9:16 Reel preset with subtle tone polish and Reels-safe Romanian subtitles",
+    "resolution": "9:16",
+    "fps": 25,
+    "export_quality": "master_max",
+    "color_grade": "none",
+    "color_adjust": {
+      "brightness": 4,
+      "contrast": 8,
+      "saturation": 3,
+      "highlights": -6,
+      "shadows": 10,
+      "clarity": 8
+    },
+    "fade_in_sec": 0.8,
+    "fade_out_sec": 1.2,
+    "enable_transition_sfx": false,
+    "loudnorm": true,
+    "subtitle_style": "clean_minimal",
+    "subtitle_font": "bahnschrift",
+    "subtitle_color": "#FAF9F6",
+    "subtitle_size": 46,
+    "subtitle_y_pct": 74,
+    "question_defaults": {
+      "font": "georgia",
+      "size": 84,
+      "color": "#FFFFFF",
+      "y_pct": 20,
+      "animation": "typewriter_drop",
+      "mute_voice": true,
+      "mute_fade_sec": 0.08,
+      "sfx": true,
+      "sfx_type": "mechanical_keyboard",
+      "sfx_volume": 0.72
+    }
+  },
+  "sony_4k_master": {
+    "description": "Landscape 4K 25p S-Cinetone projector/archive master preset",
+    "resolution": "4k",
+    "fps": 25,
+    "export_quality": "master_max",
+    "color_grade": "none",
+    "color_adjust": {
+      "contrast": 6,
+      "saturation": 3,
+      "highlights": -6,
+      "shadows": 8
+    },
+    "fade_in_sec": 0.8,
+    "fade_out_sec": 1.2,
+    "enable_transition_sfx": false,
+    "loudnorm": true
+  }
+}

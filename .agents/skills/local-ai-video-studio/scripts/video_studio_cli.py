@@ -18,21 +18,14 @@ from media_ingest import (
     RESOLUTION_PRESETS,
     get_ffmpeg_exe,
     inspect_media,
-    load_photo_bgr,
-    smart_frame_image,
     normalize_video_clip,
-    ingest_from_downloads,
 )
 from transitions_and_fx import (
     MODEL_CACHE_DIR,
-    INT8_MODEL_PATH,
     COLOR_GRADE_PRESETS,
     TITLE_STYLES,
     SUBTITLE_STYLES,
-    init_amd_xdna2_npu,
-    ensure_int8_qdq_onnx_model,
-    get_ort_session_info,
-    animate_photo_frames,
+    PRO_TRANSITION_TYPES,
     render_transition_frames,
     apply_color_grade,
     apply_color_adjust,
@@ -48,18 +41,233 @@ from transitions_and_fx import (
     apply_video_frame_motion,
 )
 from audio_engine import (
-    build_transition_sfx_track,
     build_timeline_master_audio,
-    analyze_audio_beats,
     snap_clips_to_beats,
+    detect_audio_silences,
     transcribe_media_ro,
+    compact_cues_for_llm,
     write_srt_file,
     parse_srt_file,
-    normalize_romanian_diacritics,
 )
 
 NORM_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "norm_clips")
 os.makedirs(NORM_CACHE_DIR, exist_ok=True)
+PRESETS_JSON_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "references", "presets.json"))
+X264_PRESET_NAMES = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}
+
+
+def compute_norm_cache_path(
+    path,
+    mtime,
+    start_sec,
+    duration_sec,
+    norm_speed,
+    target_w,
+    target_h,
+    norm_fps,
+    fit_mode,
+    focus_xy,
+    ffmpeg_crop_scale=1.0,
+):
+    """Canonical cache path generator shared by prepare_clip_stream and _estimate_clip_info."""
+    dur_val = float(duration_sec) if duration_sec is not None else None
+    key = (
+        f"{os.path.abspath(path)}_{int(mtime)}_{float(start_sec)}_{dur_val}_"
+        f"{float(norm_speed)}_{int(target_w)}x{int(target_h)}_{int(norm_fps)}_"
+        f"{fit_mode}_{focus_xy}_{float(ffmpeg_crop_scale):.3f}_v4_vidonly"
+    )
+    norm_name = hashlib.md5(key.encode("utf-8")).hexdigest()[:14]
+    return os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
+
+
+def prune_norm_cache(max_bytes=2 * 1024 * 1024 * 1024, max_age_days=14, remove_all=False):
+    """Evicts old or excess files from models/norm_clips using LRU (atime/mtime) policy."""
+    if not os.path.isdir(NORM_CACHE_DIR):
+        return {"removed_files": 0, "freed_mb": 0.0, "remaining_files": 0, "remaining_mb": 0.0}
+    now = time.time()
+    cutoff = now - float(max_age_days) * 86400.0
+    entries = []
+    for de in os.scandir(NORM_CACHE_DIR):
+        if not de.is_file():
+            continue
+        try:
+            st = de.stat()
+            entries.append((de.path, st.st_size, max(st.st_mtime, st.st_atime)))
+        except OSError:
+            pass
+
+    removed = 0
+    freed = 0
+    kept = []
+    # 1. Remove expired or all if requested
+    for fpath, sz, ts in entries:
+        if remove_all or ts < cutoff:
+            try:
+                os.remove(fpath)
+                removed += 1
+                freed += sz
+            except OSError:
+                kept.append((fpath, sz, ts))
+        else:
+            kept.append((fpath, sz, ts))
+
+    # 2. Enforce max_bytes cap (oldest first)
+    kept.sort(key=lambda x: x[2])
+    total_sz = sum(x[1] for x in kept)
+    final_kept = []
+    for fpath, sz, ts in kept:
+        if total_sz > max_bytes:
+            try:
+                os.remove(fpath)
+                removed += 1
+                freed += sz
+                total_sz -= sz
+            except OSError:
+                final_kept.append((fpath, sz, ts))
+        else:
+            final_kept.append((fpath, sz, ts))
+
+    return {
+        "removed_files": removed,
+        "freed_mb": round(freed / (1024.0 * 1024.0), 1),
+        "remaining_files": len(final_kept),
+        "remaining_mb": round(sum(x[1] for x in final_kept) / (1024.0 * 1024.0), 1),
+    }
+
+
+def cmd_clean_cache(args):
+    """Prunes old/excess normalized video cache files in models/norm_clips."""
+    max_mb = float(getattr(args, "max_mb", 2048.0))
+    max_days = float(getattr(args, "max_days", 14.0))
+    remove_all = bool(getattr(args, "all", False))
+    res = prune_norm_cache(
+        max_bytes=int(max_mb * 1024 * 1024),
+        max_age_days=max_days,
+        remove_all=remove_all,
+    )
+    res["status"] = "ok"
+    res["cache_dir"] = NORM_CACHE_DIR
+    print(json.dumps(res, indent=2))
+
+
+def load_studio_presets():
+    """Loads named timeline presets from references/presets.json."""
+    if os.path.exists(PRESETS_JSON_PATH):
+        try:
+            with open(PRESETS_JSON_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+    return {}
+
+
+def resolve_timeline_presets_and_questions(raw_tl):
+    """Applies named `preset` inheritance and expands high-level `questions[]` into
+    `subtitles[]`, `audio_mutes[]`, and `sfx_events[]` on a shallow copy of the timeline."""
+    tl = dict(raw_tl or {})
+    presets = load_studio_presets()
+
+    # 1. Apply named studio preset if `preset` (or `studio_preset`) matches a key in presets.json
+    preset_name = tl.get("studio_preset") or (tl.get("preset") if str(tl.get("preset", "")).strip() in presets else None)
+    q_defaults = {
+        "font": "georgia",
+        "size": 84,
+        "color": "#FFFFFF",
+        "y_pct": 20,
+        "animation": "typewriter_drop",
+        "mute_voice": True,
+        "mute_fade_sec": 0.08,
+        "sfx": True,
+        "sfx_type": "mechanical_keyboard",
+        "sfx_volume": 0.72,
+    }
+    if preset_name and preset_name in presets:
+        p_cfg = presets[preset_name]
+        if isinstance(p_cfg.get("question_defaults"), dict):
+            q_defaults.update(p_cfg["question_defaults"])
+        merged = {}
+        for k, v in p_cfg.items():
+            if k in ("description", "question_defaults"):
+                continue
+            merged[k] = dict(v) if isinstance(v, dict) else v
+        for k, v in tl.items():
+            if k == "color_adjust" and isinstance(v, dict) and isinstance(merged.get("color_adjust"), dict):
+                if len(v) == 0:
+                    merged["color_adjust"] = {}
+                else:
+                    ca = dict(merged["color_adjust"])
+                    ca.update(v)
+                    merged["color_adjust"] = ca
+            else:
+                merged[k] = v
+        tl = merged
+        tl["_resolved_preset"] = preset_name
+
+    # 2. Expand high-level `questions[]` into typewriter header cues + voice mutes + keyboard SFX
+    questions = tl.get("questions")
+    if isinstance(questions, list) and len(questions) > 0:
+        subs = list(tl.get("subtitles") or [])
+        mutes = list(tl.get("audio_mutes") or [])
+        sfx_evs = list(tl.get("sfx_events") or [])
+        # Stagger keyboard recording offsets so consecutive questions sound distinct
+        kb_offsets = [0.04, 2.38, 4.72, 7.05, 1.18]
+
+        for q_idx, q in enumerate(questions):
+            if not isinstance(q, dict) or not q.get("text"):
+                continue
+            q_text = str(q["text"]).strip()
+            q_start = max(0.0, float(q.get("start_sec", 0.0)))
+            q_end = max(q_start + 0.5, float(q.get("end_sec", q_start + 2.2)))
+            q_dur = q_end - q_start
+
+            # Auto-compute natural typing duration proportional to character count
+            auto_type_dur = round(float(np.clip(len(q_text) * 0.052, 0.75, min(q_dur * 0.75, 2.0))), 2)
+            type_dur = float(q.get("type_duration_sec", auto_type_dur))
+
+            cue = {
+                "start_sec": round(q_start, 3),
+                "end_sec": round(q_end, 3),
+                "text": q_text,
+                "font": q.get("font", q_defaults["font"]),
+                "size": int(q.get("size", q_defaults["size"])),
+                "color": q.get("color", q_defaults["color"]),
+                "y_pct": float(q.get("y_pct", q_defaults["y_pct"])),
+                "animation": q.get("animation", q_defaults["animation"]),
+                "type_duration_sec": type_dur,
+                "max_lines": int(q.get("max_lines", 3)),
+            }
+            subs.append(cue)
+
+            if bool(q.get("mute_voice", q_defaults["mute_voice"])):
+                m_start = float(q.get("mute_start_sec", q_start))
+                m_end = float(q.get("mute_end_sec", q_end))
+                m_fade = float(q.get("mute_fade_sec", q_defaults["mute_fade_sec"]))
+                mutes.append({
+                    "start_sec": round(max(0.0, m_start), 3),
+                    "end_sec": round(max(m_start + 0.1, m_end), 3),
+                    "fade_sec": m_fade,
+                })
+
+            if bool(q.get("sfx", q_defaults["sfx"])):
+                s_start = float(q.get("sfx_start_sec", max(0.0, q_start - 0.07)))
+                s_dur = float(q.get("sfx_duration_sec", min(q_dur, type_dur + 0.45)))
+                s_off = float(q.get("sfx_offset_sec", kb_offsets[q_idx % len(kb_offsets)]))
+                sfx_evs.append({
+                    "type": q.get("sfx_type", q_defaults["sfx_type"]),
+                    "start_sec": round(max(0.0, s_start), 3),
+                    "duration_sec": round(max(0.3, s_dur), 3),
+                    "source_offset_sec": s_off,
+                    "volume": float(q.get("sfx_volume", q_defaults["sfx_volume"])),
+                })
+
+        subs.sort(key=lambda c: float(c.get("start_sec", 0.0)))
+        tl["subtitles"] = subs
+        tl["audio_mutes"] = mutes
+        tl["sfx_events"] = sfx_evs
+
+    return tl
 
 
 def resolve_resolution(res_spec, first_media_meta=None):
@@ -93,13 +301,11 @@ def resolve_fps(fps_spec, first_media_meta=None):
 
 
 def cmd_doctor(args):
-    """Runs hardware & dependency diagnostics for AMD Ryzen AI 7 350 + Radeon 860M + XDNA 2 NPU."""
-    import onnxruntime as ort
-
-    providers = ort.get_available_providers()
+    """Runs hardware & dependency diagnostics for the local video editing pipeline."""
     ffmpeg_exe = get_ffmpeg_exe()
-    npu_info = init_amd_xdna2_npu()
-    int8_path = ensure_int8_qdq_onnx_model()
+    amf_enc = resolve_video_encoder("h264_amf")
+    kb_wav = os.path.join(MODEL_CACHE_DIR, "sfx", "mechanical_keyboard_real.wav")
+    presets = load_studio_presets()
 
     report = {
         "status": "ok",
@@ -107,18 +313,14 @@ def cmd_doctor(args):
         "python_version": sys.version.split()[0],
         "opencv_version": cv2.__version__,
         "opencl_gpu_enabled": bool(cv2.ocl.useOpenCL()),
-        "onnxruntime_version": ort.__version__,
-        "onnxruntime_providers": providers,
-        "directml_gpu_enabled": "DmlExecutionProvider" in providers,
-        "amd_xdna2_npu": npu_info,
-        "int8_qdq_model_ready": os.path.exists(int8_path),
-        "int8_qdq_model_size_mb": round(os.path.getsize(int8_path) / (1024 * 1024), 2) if os.path.exists(int8_path) else 0.0,
-        "hardware_video_encoder": "h264_amf (AMD VCN 4.0 Media Engine)",
         "ffmpeg_executable": ffmpeg_exe,
         "ffmpeg_exists": os.path.exists(ffmpeg_exe),
-        "model_cache_dir": MODEL_CACHE_DIR,
-        "color_grade_presets": COLOR_GRADE_PRESETS,
-        "title_overlay_styles": TITLE_STYLES,
+        "amf_gpu_preview_ready": (amf_enc == "h264_amf"),
+        "default_export_dir": DEFAULT_EXPORT_DIR,
+        "default_export_dir_exists": os.path.isdir(DEFAULT_EXPORT_DIR),
+        "presets_loaded": list(presets.keys()),
+        "keyboard_sfx_ready": os.path.exists(kb_wav),
+        "pro_transitions": PRO_TRANSITION_TYPES,
         "subtitle_styles": SUBTITLE_STYLES,
         "romanian_whisper_ready": True,
     }
@@ -130,10 +332,10 @@ def cmd_doctor(args):
 
 
 def cmd_inspect(args):
-    """Inspects one or more photos/videos from iPhone, Android/OnePlus, or cameras."""
+    """Inspects one or more video files via FFmpeg."""
     results = []
     for p in args.inputs:
-        results.append(inspect_media(p))
+        results.append(inspect_media(p, detect_focus=False))
 
     payload = {"count": len(results), "media": results}
     if args.output:
@@ -143,25 +345,72 @@ def cmd_inspect(args):
     print(json.dumps(payload, indent=2))
 
 
-def cmd_analyze_audio(args):
-    """Analyzes an audio/video file to extract BPM and beat/onset timestamps."""
-    info = analyze_audio_beats(args.input)
-    if args.output:
+def cmd_analyze(args):
+    """All-in-one local media analyzer for Sony clips: runs inspect + FFmpeg silencedetect +
+    optional Romanian Whisper transcription (auto-chunked to 1-line 3-4 word Reel cues).
+    Saves full JSON to --output and prints a compact, token-lean summary to stdout."""
+    in_path = os.path.abspath(args.input)
+    meta = inspect_media(in_path, detect_focus=False)
+    has_audio = bool(meta.get("has_audio", False))
+
+    silences = []
+    if has_audio and meta.get("media_type") == "video":
+        silences = detect_audio_silences(
+            in_path,
+            noise_db=float(getattr(args, "silence_db", -34.0)),
+            min_silence_sec=float(getattr(args, "min_silence", 0.85)),
+        )
+
+    tr_full = None
+    if has_audio and not getattr(args, "no_transcribe", False):
+        tr_full = transcribe_media_ro(
+            in_path,
+            language=getattr(args, "language", "ro") or "ro",
+            model_size=getattr(args, "model", "large-v3-turbo") or "large-v3-turbo",
+            max_words_per_cue=int(getattr(args, "max_words", 4)),
+            max_chars_per_cue=int(getattr(args, "max_chars", 28)),
+            max_lines=int(getattr(args, "max_lines", 1)),
+        )
+
+    full_payload = {
+        "status": "ok",
+        "media": {
+            "path": meta.get("path"),
+            "filename": meta.get("filename"),
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "orientation": meta.get("orientation"),
+            "fps": meta.get("fps"),
+            "duration_sec": meta.get("duration_sec"),
+            "has_audio": has_audio,
+            "is_hdr": meta.get("is_hdr", False),
+        },
+        "silences": silences,
+        "cue_count": len(tr_full.get("cues", [])) if tr_full else 0,
+        "full_text": tr_full.get("full_text", "") if tr_full else "",
+        "cues": tr_full.get("cues", []) if tr_full else [],
+    }
+
+    if getattr(args, "output", None):
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
         with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(info, f, indent=2)
-    print(json.dumps(info, indent=2))
+            json.dump(full_payload, f, indent=2, ensure_ascii=False)
 
+    if getattr(args, "srt", None) and tr_full and tr_full.get("cues"):
+        write_srt_file(tr_full["cues"], args.srt)
 
-def cmd_ingest_downloads(args):
-    """Scans the user's Downloads folder for recent Google Photos .zip exports or iPhone .MOV/.MP4/.HEIC files
-    and imports them into D:\\VideoAIEditingLocal\\inputs."""
-    res = ingest_from_downloads(
-        downloads_dir=getattr(args, "downloads_dir", None),
-        inputs_dir=getattr(args, "inputs_dir", r"D:\VideoAIEditingLocal\inputs"),
-        max_age_hours=float(getattr(args, "max_age_hours", 72.0)),
-    )
-    print(json.dumps(res, indent=2))
+    # Print token-lean summary to stdout (omits raw_video_stream and per-word arrays)
+    compact_silences = [f"{s['start_sec']:.2f}-{s['end_sec']:.2f} ({s['duration_sec']:.1f}s)" for s in silences]
+    compact_cues = [f"[{c['start_sec']:.2f}-{c['end_sec']:.2f}] {c['text']}" for c in compact_cues_for_llm(full_payload["cues"])]
+    compact_out = {
+        "status": "ok",
+        "saved_json": os.path.abspath(args.output) if getattr(args, "output", None) else None,
+        "media": full_payload["media"],
+        "silences": compact_silences,
+        "cue_count": full_payload["cue_count"],
+        "cues": compact_cues,
+    }
+    print(json.dumps(compact_out, indent=2, ensure_ascii=False))
 
 
 def cmd_transcribe(args):
@@ -170,16 +419,21 @@ def cmd_transcribe(args):
     in_path = os.path.abspath(args.input)
     lang = getattr(args, "language", "ro") or "ro"
     model_size = getattr(args, "model", "large-v3-turbo") or "large-v3-turbo"
-    style = getattr(args, "style", "instagram_clean") or "instagram_clean"
+    style = getattr(args, "style", "clean_minimal") or "clean_minimal"
+    max_words = int(getattr(args, "max_words", 4))
+    max_chars = int(getattr(args, "max_chars", 28))
+    max_lines = getattr(args, "max_lines", 1)
+    include_full = bool(getattr(args, "full", False))
 
     if in_path.lower().endswith(".json"):
-        with open(in_path, "r", encoding="utf-8") as f:
+        with open(in_path, "r", encoding="utf-8-sig") as f:
             tl = json.load(f)
+        resolved_tl = resolve_timeline_presets_and_questions(tl)
         clips = tl.get("clips", [])
         if not clips:
             raise ValueError("Timeline JSON contains no clips.")
         first_meta = inspect_media(clips[0]["path"], detect_focus=False)
-        fps = resolve_fps(tl.get("fps", "source"), first_meta)
+        fps = resolve_fps(resolved_tl.get("fps", "source"), first_meta)
 
         all_cues = []
         cursor_sec = 0.0
@@ -207,9 +461,12 @@ def cmd_transcribe(args):
                         c_path,
                         language=lang,
                         model_size=model_size,
+                        max_words_per_cue=max_words,
+                        max_chars_per_cue=max_chars,
                         start_offset_sec=cursor_sec - prev_overlap_sec,
                         clip_start_sec=start_s,
                         clip_duration_sec=c_dur,
+                        max_lines=max_lines,
                     )
                     for cue in tr_res.get("cues", []):
                         cue["style"] = style
@@ -234,13 +491,20 @@ def cmd_transcribe(args):
             "language": lang,
             "subtitle_style": style,
             "cue_count": len(all_cues),
-            "subtitles": all_cues,
+            "subtitles": all_cues if include_full else compact_cues_for_llm(all_cues),
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return
 
     # Single video/audio file transcription
-    res = transcribe_media_ro(in_path, language=lang, model_size=model_size)
+    res = transcribe_media_ro(
+        in_path,
+        language=lang,
+        model_size=model_size,
+        max_words_per_cue=max_words,
+        max_chars_per_cue=max_chars,
+        max_lines=max_lines,
+    )
     for cue in res.get("cues", []):
         cue["style"] = style
     srt_path = getattr(args, "srt", None) or (os.path.splitext(in_path)[0] + f".{lang}.srt")
@@ -250,7 +514,14 @@ def cmd_transcribe(args):
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(res, f, indent=2, ensure_ascii=False)
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    stdout_res = res if include_full else {
+        "path": res["path"],
+        "srt_path": res["srt_path"],
+        "language": res["language"],
+        "cue_count": res["cue_count"],
+        "cues": compact_cues_for_llm(res.get("cues", [])),
+    }
+    print(json.dumps(stdout_res, indent=2, ensure_ascii=False))
 
 
 _PROBED_ENCODERS = {}
@@ -324,8 +595,11 @@ def resolve_export_quality(timeline_cfg=None, cli_override=None):
     if not cli_override:
         if "crf" in tl and tl.get("crf") is not None:
             prof["crf"] = int(tl["crf"])
-        if tl.get("preset"):
-            prof["preset"] = str(tl["preset"])
+        enc_preset = tl.get("x264_preset") or (
+            tl.get("preset") if str(tl.get("preset", "")).strip().lower() in X264_PRESET_NAMES else None
+        )
+        if enc_preset:
+            prof["preset"] = str(enc_preset).strip().lower()
         if tl.get("encoder"):
             prof["encoder"] = str(tl["encoder"])
     return prof
@@ -418,45 +692,8 @@ class FFmpegFramePipe:
             raise RuntimeError(f"FFmpeg encoding failed (exit {ret}): {stderr_bytes.decode('utf-8', errors='replace')}")
 
 
-def cmd_animate_photo(args):
-    """Animates a single photo (iPhone HEIC, OnePlus JPG, etc.) into an MP4 clip."""
-    meta = inspect_media(args.input)
-    w, h = resolve_resolution(args.resolution, meta)
-    fps = resolve_fps(args.fps, meta)
-    num_frames = max(int(round(args.duration * fps)), 2)
-
-    img_bgr = load_photo_bgr(args.input)
-    framed = smart_frame_image(img_bgr, w, h, fit_mode=args.fit_mode)
-    cache_key = hashlib.md5(f"{os.path.abspath(args.input)}_{w}x{h}_{args.fit_mode}".encode()).hexdigest()[:10]
-
-    frames = animate_photo_frames(
-        framed,
-        num_frames,
-        effect=args.effect,
-        cache_key=cache_key,
-        color_grade=getattr(args, "color_grade", None),
-    )
-    pipe = FFmpegFramePipe(args.output, w, h, fps)
-    for f in frames:
-        pipe.write(f)
-    pipe.close()
-
-    result = {
-        "status": "ok",
-        "input": os.path.abspath(args.input),
-        "output": os.path.abspath(args.output),
-        "resolution": f"{w}x{h}",
-        "fps": fps,
-        "duration_sec": round(num_frames / float(fps), 3),
-        "effect": args.effect,
-        "fit_mode": args.fit_mode,
-        "encoder": pipe.encoder,
-    }
-    print(json.dumps(result, indent=2))
-
-
-def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_grade=None, global_color_adjust=None, encoder="h264_amf"):
-    """Prepares a photo or video clip, returning (meta, norm_video_path_or_none, approx_frames, frame_generator)."""
+def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_grade=None, global_color_adjust=None, encoder="libx264"):
+    """Prepares a video clip stream, returning (meta, norm_video_path, approx_frames, frame_generator)."""
     path = clip_cfg["path"]
     meta = inspect_media(path, detect_focus=False)
     fit_mode = clip_cfg.get("fit_mode", "smart_crop")
@@ -465,30 +702,6 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
     color_adjust = clip_cfg.get("color_adjust", global_color_adjust)
     use_color_adjust = has_active_color_adjust(color_adjust)
     title_overlay = clip_cfg.get("title_overlay", None)
-
-    if meta["media_type"] == "photo":
-        duration = float(clip_cfg.get("duration_sec", 2.5))
-        num_frames = max(int(round(duration * target_fps)), 2)
-        effect = clip_cfg.get("effect", "parallax_push")
-
-        def _photo_gen():
-            img_bgr = load_photo_bgr(path)
-            framed = smart_frame_image(img_bgr, target_w, target_h, fit_mode=fit_mode, focus_xy=focus_xy)
-            cache_key = hashlib.md5(f"{os.path.abspath(path)}_{target_w}x{target_h}_{fit_mode}_{focus_xy}_v3".encode()).hexdigest()[:10]
-            frames = animate_photo_frames(
-                framed,
-                num_frames,
-                effect=effect,
-                cache_key=cache_key,
-                color_grade=color_grade,
-                title_overlay=title_overlay,
-            )
-            for f in frames:
-                if use_color_adjust:
-                    f = apply_color_adjust(f, color_adjust)
-                yield f
-
-        return meta, None, num_frames, _photo_gen()
 
     # Video clip: normalize VFR/HDR/aspect into persistent NORM_CACHE_DIR so on-the-fly tweaks are instant
     start_sec = float(clip_cfg.get("start_sec", 0.0))
@@ -512,10 +725,19 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
     ffmpeg_crop_scale = crop_scale if (fit_mode == "smart_crop" and crop_scale > 1.002 and not eased_zoom_cfg) else 1.0
     post_crop_scale = 1.0 if ffmpeg_crop_scale > 1.002 else crop_scale
 
-    norm_name = hashlib.md5(
-        f"{os.path.abspath(path)}_{mtime}_{start_sec}_{duration_sec}_{norm_speed}_{target_w}x{target_h}_{norm_fps}_{fit_mode}_{focus_xy}_{ffmpeg_crop_scale:.3f}_v3".encode()
-    ).hexdigest()[:14]
-    norm_path = os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
+    norm_path = compute_norm_cache_path(
+        path=path,
+        mtime=mtime,
+        start_sec=start_sec,
+        duration_sec=duration_sec,
+        norm_speed=norm_speed,
+        target_w=target_w,
+        target_h=target_h,
+        norm_fps=norm_fps,
+        fit_mode=fit_mode,
+        focus_xy=focus_xy,
+        ffmpeg_crop_scale=ffmpeg_crop_scale,
+    )
     normalize_video_clip(
         path,
         norm_path,
@@ -963,13 +1185,29 @@ def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps):
     start_sec = float(clip_cfg.get("start_sec", 0.0))
     dur_cfg = clip_cfg.get("duration_sec", None)
     speed_factor = max(float(clip_cfg.get("speed", 1.0)), 0.1)
+    speed_ramp_cfg = clip_cfg.get("speed_ramp", None)
+    crop_scale = float(clip_cfg.get("crop_scale", 1.0) or 1.0)
+    eased_zoom_cfg = clip_cfg.get("eased_zoom", None)
     fit_mode = clip_cfg.get("fit_mode", "smart_crop")
     focus_xy = clip_cfg.get("focus_xy", None)
     mtime = int(os.path.getmtime(path))
-    norm_name = hashlib.md5(
-        f"{os.path.abspath(path)}_{mtime}_{start_sec}_{float(dur_cfg) if dur_cfg is not None else None}_{speed_factor}_{target_w}x{target_h}_{target_fps}_{fit_mode}_{focus_xy}_v2".encode()
-    ).hexdigest()[:14]
-    norm_path = os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
+    native_fps = max(int(round(float(meta.get("fps") or target_fps))), int(target_fps))
+    norm_fps = native_fps if speed_ramp_cfg else target_fps
+    norm_speed = 1.0 if speed_ramp_cfg else speed_factor
+    ffmpeg_crop_scale = crop_scale if (fit_mode == "smart_crop" and crop_scale > 1.002 and not eased_zoom_cfg) else 1.0
+    norm_path = compute_norm_cache_path(
+        path=path,
+        mtime=mtime,
+        start_sec=start_sec,
+        duration_sec=dur_cfg,
+        norm_speed=norm_speed,
+        target_w=target_w,
+        target_h=target_h,
+        norm_fps=norm_fps,
+        fit_mode=fit_mode,
+        focus_xy=focus_xy,
+        ffmpeg_crop_scale=ffmpeg_crop_scale,
+    )
     if os.path.exists(norm_path):
         cap_probe = cv2.VideoCapture(norm_path)
         cnt = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -991,11 +1229,12 @@ def cmd_render(args):
     beat-sync support, and AMD AMF hardware encoding (with libx264 fallback)."""
     t_wall_start = time.perf_counter()
     t_cpu_start = time.process_time()
-    npu_state = init_amd_xdna2_npu()
-    _emit_progress("init", 3, "Initializing studio hardware...")
+    npu_state = {"npu_detected": False, "status": "lazy_skipped_for_video"}
+    _emit_progress("init", 3, "Initializing studio pipeline...")
 
-    with open(args.timeline, "r", encoding="utf-8") as f:
-        tl = json.load(f)
+    with open(args.timeline, "r", encoding="utf-8-sig") as f:
+        raw_tl = json.load(f)
+    tl = resolve_timeline_presets_and_questions(raw_tl)
 
     if not getattr(args, "output", None):
         stem = os.path.splitext(os.path.basename(args.timeline))[0] or "export"
@@ -1055,6 +1294,7 @@ def cmd_render(args):
     global_sub_font = tl.get("subtitle_font", None)
     global_sub_color = tl.get("subtitle_color", None)
     global_sub_size = tl.get("subtitle_size", None)
+    global_sub_max_lines = tl.get("subtitle_max_lines", None)
     zoom_moments = tl.get("zoom_moments", []) or []
     auto_subs_ro = bool(tl.get("auto_subtitles_ro", False))
     loudnorm = bool(tl.get("loudnorm", True))
@@ -1082,6 +1322,14 @@ def cmd_render(args):
     if tl.get("subtitles_srt") and os.path.exists(str(tl.get("subtitles_srt"))):
         subtitle_cues.extend(parse_srt_file(tl["subtitles_srt"]))
         has_top_level_subs = True
+    if tl.get("subtitles_from") and os.path.exists(str(tl.get("subtitles_from"))):
+        with open(str(tl["subtitles_from"]), "r", encoding="utf-8-sig") as sf:
+            sf_data = json.load(sf)
+        sf_cues = sf_data.get("cues", sf_data.get("subtitles", sf_data if isinstance(sf_data, list) else []))
+        for sc in sf_cues:
+            if isinstance(sc, dict) and sc.get("text"):
+                subtitle_cues.append(dict(sc))
+                has_top_level_subs = True
     if isinstance(tl.get("subtitles"), list) and len(tl["subtitles"]) > 0:
         for sc in tl["subtitles"]:
             if isinstance(sc, dict) and sc.get("text"):
@@ -1145,9 +1393,18 @@ def cmd_render(args):
         fade_out_sec = round(overlap_out / float(target_fps), 3)
 
         is_muted_clip = bool(clip_cfg.get("mute", bool(clip_cfg.get("speed_ramp"))))
-        if overlaps_win and norm_path and meta.get("has_audio") and not is_muted_clip:
+        clip_speed = float(clip_cfg.get("speed", 1.0))
+        clip_src_start = float(clip_cfg.get("start_sec", 0.0))
+        clip_src_dur = clip_cfg.get("duration_sec", None)
+        if clip_src_dur is not None:
+            clip_src_dur = float(clip_src_dur)
+        if overlaps_win and meta.get("media_type") == "video" and meta.get("has_audio") and not is_muted_clip and (0.5 <= clip_speed <= 2.0):
             clip_audio_segments.append({
                 "clip_index": idx,
+                "source_path": clip_cfg["path"],
+                "source_start_sec": clip_src_start,
+                "source_duration_sec": clip_src_dur,
+                "speed_factor": clip_speed,
                 "norm_path": norm_path,
                 "timeline_start_sec": clip_start_sec,
                 "timeline_dur_sec": clip_dur_sec,
@@ -1163,12 +1420,15 @@ def cmd_render(args):
         clip_subs = expand_clip_subtitle_cues(clip_cfg, sub_win_start, sub_win_dur)
         if clip_subs:
             subtitle_cues.extend(clip_subs)
-        elif overlaps_win and auto_subs_ro and not has_top_level_subs and norm_path and meta.get("has_audio") and not clip_cfg.get("mute", False):
+        elif overlaps_win and auto_subs_ro and not has_top_level_subs and meta.get("media_type") == "video" and meta.get("has_audio") and not clip_cfg.get("mute", False):
             _emit_progress("transcribe", 25, f"Transcribing Romanian speech for clip {idx + 1}...")
             tr_res = transcribe_media_ro(
-                norm_path,
+                clip_cfg["path"],
                 language=tl.get("subtitle_language", "ro"),
                 start_offset_sec=clip_start_sec,
+                clip_start_sec=clip_src_start,
+                clip_duration_sec=clip_src_dur,
+                max_lines=global_sub_max_lines,
             )
             for ac in tr_res.get("cues", []):
                 ac["style"] = clip_cfg.get("subtitle_style", global_sub_style)
@@ -1243,6 +1503,7 @@ def cmd_render(args):
                         default_font=global_sub_font,
                         default_color=global_sub_color,
                         default_size=global_sub_size,
+                        default_max_lines=global_sub_max_lines,
                     )
                 # Optional cinema intro fade-in from black / outro fade-out to black
                 fade_gain = 1.0
@@ -1428,7 +1689,7 @@ def cmd_render(args):
     else:
         val_json_path = os.path.splitext(args.output)[0] + "_validation.json"
     validation_report = run_validation(args.output, timeline_cfg=tl, output_json_path=val_json_path)
-    ort_info = get_ort_session_info()
+    prune_norm_cache()
     _emit_progress("done", 100, "Render complete!")
 
     summary = {
@@ -1466,194 +1727,11 @@ def cmd_render(args):
             "avg_system_cpu_load_pct": avg_cpu_pct,
             "video_encoder": f"{pipe.encoder} (AMD VCN 4.0 Hardware Media Engine)" if pipe.encoder == "h264_amf" else pipe.encoder,
             "frame_compositor": "OpenCV SIMD cv2.blendLinear + OpenCL UMat",
-            "onnx_segmentation": ort_info,
-            "amd_xdna2_npu": npu_state,
         },
         "transitions_rendered": transition_log,
         "validation": validation_report,
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
-
-
-def cmd_create_reel(args):
-    """High-level Instagram preset generator: builds a complete timeline JSON from raw media files
-    (with smart framing, varied 3D/camera effects, transitions, optional music beat-sync, and Romanian subtitles)
-    and optionally renders it right away."""
-    PRESETS = {
-        "reel_travel": {
-            "resolution": "9:16",
-            "fps": 60,
-            "color_grade": "warm_golden_hour",
-            "subtitle_style": "instagram_clean",
-            "photo_effects": ["parallax_push", "parallax_pop", "dolly_vertigo", "parallax_orbit", "cinematic_3d_floating"],
-            "video_effects": ["slow_zoom_in", "none", "punch_in"],
-            "transitions": ["subject_mask_wipe", "whip_pan_right", "light_leak", "zoom_blur", "luma_fade"],
-            "photo_dur": 2.0,
-            "video_dur": 3.5,
-        },
-        "reel_talking_head": {
-            "resolution": "9:16",
-            "fps": 60,
-            "color_grade": "kodak_film",
-            "subtitle_style": "reel_karaoke",
-            "photo_effects": ["parallax_push", "ken_burns_in"],
-            "video_effects": ["none", "slow_zoom_in", "punch_in"],
-            "transitions": ["whip_pan_right", "zoom_blur", "crossfade"],
-            "photo_dur": 2.2,
-            "video_dur": 6.0,
-        },
-        "post_4x5": {
-            "resolution": "4:5",
-            "fps": 30,
-            "color_grade": "vibrant_pop",
-            "subtitle_style": "instagram_clean",
-            "photo_effects": ["parallax_push", "parallax_orbit", "ken_burns_in", "parallax_pop"],
-            "video_effects": ["slow_zoom_in", "none"],
-            "transitions": ["light_leak", "luma_fade", "crossfade", "whip_pan_right"],
-            "photo_dur": 2.2,
-            "video_dur": 4.0,
-        },
-        "post_1x1": {
-            "resolution": "1:1",
-            "fps": 30,
-            "color_grade": "cinematic_teal_orange",
-            "subtitle_style": "instagram_clean",
-            "photo_effects": ["parallax_push", "parallax_pop", "ken_burns_in"],
-            "video_effects": ["none", "slow_zoom_in"],
-            "transitions": ["luma_fade", "zoom_blur", "crossfade"],
-            "photo_dur": 2.2,
-            "video_dur": 4.0,
-        },
-        "editorial_4x5": {
-            "resolution": "4:5",
-            "fps": 30,
-            "color_grade": "editorial_warm_clean",
-            "subtitle_style": "editorial_warm",
-            "title_style": "editorial_serif",
-            "fit_mode": "editorial_card",
-            "photo_effects": ["ken_burns_in", "ken_burns_out", "static"],
-            "video_effects": ["none", "slow_zoom_in"],
-            "transitions": ["luma_fade", "crossfade", "light_leak"],
-            "photo_dur": 2.4,
-            "video_dur": 4.5,
-        },
-        "editorial_reel": {
-            "resolution": "9:16",
-            "fps": 60,
-            "color_grade": "editorial_warm_clean",
-            "subtitle_style": "editorial_warm",
-            "title_style": "editorial_serif",
-            "fit_mode": "smart_crop",
-            "photo_effects": ["parallax_push", "ken_burns_in", "parallax_orbit"],
-            "video_effects": ["none", "slow_zoom_in"],
-            "transitions": ["luma_fade", "light_leak", "crossfade"],
-            "photo_dur": 2.2,
-            "video_dur": 4.5,
-        },
-    }
-
-    p_cfg = PRESETS[args.preset]
-    res = getattr(args, "resolution", None) or p_cfg["resolution"]
-    fps = int(args.fps) if getattr(args, "fps", None) else p_cfg["fps"]
-    grade = getattr(args, "color_grade", None) or p_cfg["color_grade"]
-    sub_style = getattr(args, "subtitle_style", None) or p_cfg["subtitle_style"]
-
-    target_w, target_h = resolve_resolution(res)
-    target_ar = target_w / float(max(target_h, 1))
-
-    clips = []
-    for idx, raw_p in enumerate(args.inputs):
-        meta = inspect_media(raw_p, detect_focus=True)
-        is_vid = meta["media_type"] == "video"
-        src_ar = float(meta.get("aspect_ratio", 1.0))
-        # Use blur_pad automatically if a wide landscape shot is placed into a tall 9:16 canvas and no human crop fits well
-        ar_ratio = max(src_ar / target_ar, target_ar / max(src_ar, 1e-4))
-        fit_mode = args.fit_mode if getattr(args, "fit_mode", None) else p_cfg.get("fit_mode", "blur_pad" if ar_ratio > 2.1 else "smart_crop")
-
-        eff = (
-            p_cfg["video_effects"][idx % len(p_cfg["video_effects"])]
-            if is_vid
-            else p_cfg["photo_effects"][idx % len(p_cfg["photo_effects"])]
-        )
-        dur = min(float(meta.get("duration_sec", p_cfg["video_dur"])), p_cfg["video_dur"]) if is_vid else p_cfg["photo_dur"]
-
-        clip_entry = {
-            "path": os.path.abspath(raw_p).replace("\\", "/"),
-            "duration_sec": round(max(dur, 1.0), 2),
-            "effect": eff,
-            "fit_mode": fit_mode,
-            "focus_xy": meta.get("auto_focus_xy", "auto"),
-        }
-        if is_vid:
-            clip_entry["start_sec"] = 0.0
-            clip_entry["volume"] = 1.0
-        if idx == 0 and getattr(args, "title", None):
-            clip_entry["title_overlay"] = {
-                "text": args.title,
-                "subtitle": getattr(args, "subtitle", "") or "",
-                "style": p_cfg.get("title_style", "modern_pill"),
-                "position": "top" if res.startswith("9:16") else "bottom",
-            }
-        if idx < len(args.inputs) - 1:
-            t_name = p_cfg["transitions"][idx % len(p_cfg["transitions"])]
-            clip_entry["transition_to_next"] = {"type": t_name, "duration_sec": 0.45}
-        clips.append(clip_entry)
-
-    q_name = getattr(args, "quality_profile", None) or "master_max"
-    q_prof = resolve_export_quality({"export_quality": q_name})
-    timeline = {
-        "resolution": res,
-        "fps": fps,
-        "export_quality": q_prof["name"],
-        "crf": q_prof["crf"],
-        "preset": q_prof["preset"],
-        "encoder": q_prof["encoder"],
-        "color_grade": grade,
-        "subtitle_style": sub_style,
-        "subtitle_position": "bottom",
-        "auto_subtitles_ro": bool(getattr(args, "auto_subtitles", False)) or (args.preset == "reel_talking_head"),
-        "enable_transition_sfx": True,
-        "sfx_volume": 0.36,
-        "loudnorm": True,
-        "export_cover": True,
-        "clips": clips,
-    }
-
-    if getattr(args, "music", None):
-        timeline["audio"] = {
-            "path": os.path.abspath(args.music).replace("\\", "/"),
-            "start_sec": 0.0,
-            "volume": 0.72,
-            "fade_out_sec": 1.2,
-            "duck_under_video_audio": True,
-        }
-        if getattr(args, "beat_sync", False):
-            timeline["beat_sync"] = True
-            timeline["clips"], _ = snap_clips_to_beats(timeline["clips"], args.music)
-
-    out_tl = args.output_timeline
-    os.makedirs(os.path.dirname(os.path.abspath(out_tl)), exist_ok=True)
-    with open(out_tl, "w", encoding="utf-8") as f:
-        json.dump(timeline, f, indent=2, ensure_ascii=False)
-
-    if getattr(args, "render", None):
-        render_ns = argparse.Namespace(
-            timeline=out_tl,
-            output=args.render,
-            preview=bool(getattr(args, "preview", False)),
-            cover=True,
-            quality_profile=q_prof["name"],
-        )
-        cmd_render(render_ns)
-    else:
-        print(json.dumps({
-            "status": "ok",
-            "preset": args.preset,
-            "timeline_path": os.path.abspath(out_tl),
-            "clip_count": len(timeline["clips"]),
-            "resolution": res,
-            "fps": fps,
-        }, indent=2, ensure_ascii=False))
 
 
 def compute_timeline_spans(timeline):
@@ -1801,7 +1879,7 @@ def patch_timeline_at(
 def cmd_patch_at(args):
     """Applies a targeted edit at a timeline timestamp (--at <sec>) and optionally renders a fast slice."""
     tl_path = os.path.abspath(args.timeline)
-    with open(tl_path, "r", encoding="utf-8") as f:
+    with open(tl_path, "r", encoding="utf-8-sig") as f:
         tl = json.load(f)
 
     res = patch_timeline_at(
@@ -1852,22 +1930,30 @@ def build_parser():
     sub = p.add_subparsers(dest="command", required=True)
 
     # doctor
-    p_doc = sub.add_parser("doctor", help="Check DirectML GPU, AMD XDNA 2 NPU, INT8 ONNX, AMF Encoder, and OpenCV")
+    p_doc = sub.add_parser("doctor", help="Check local video studio dependencies, FFmpeg, AMF GPU preview, and presets")
     p_doc.add_argument("--output", "-o", help="Optional path to save doctor JSON report")
     p_doc.set_defaults(func=cmd_doctor)
 
     # inspect
-    p_ins = sub.add_parser("inspect", help="Inspect photos/videos from iPhone, OnePlus, Android, or cameras")
-    p_ins.add_argument("--inputs", "-i", nargs="+", required=True, help="Input media file paths")
+    p_ins = sub.add_parser("inspect", help="Inspect one or more video files via FFmpeg")
+    p_ins.add_argument("--inputs", "-i", nargs="+", required=True, help="Input video file paths")
     p_ins.add_argument("--output", "-o", help="Optional path to save metadata JSON")
     p_ins.set_defaults(func=cmd_inspect)
 
-    # ingest-downloads
-    p_ing = sub.add_parser("ingest-downloads", help="Import recent Google Photos .zip or iPhone .MOV/.MP4/.HEIC from Downloads")
-    p_ing.add_argument("--downloads-dir", default=None, help="Custom Downloads folder path")
-    p_ing.add_argument("--inputs-dir", default=r"D:\VideoAIEditingLocal\inputs", help="Target studio inputs folder")
-    p_ing.add_argument("--max-age-hours", type=float, default=72.0, help="Look back window in hours (default 72)")
-    p_ing.set_defaults(func=cmd_ingest_downloads)
+    # analyze (all-in-one token-lean inspect + silencedetect + Romanian 1-line transcription)
+    p_an = sub.add_parser("analyze", help="One-shot local inspect + silence detection + compact Romanian transcription")
+    p_an.add_argument("--input", "-i", required=True, help="Input Sony/video file")
+    p_an.add_argument("--language", "-l", default="ro", help="Language code ('ro', 'en', 'auto')")
+    p_an.add_argument("--model", "-m", default="large-v3-turbo", choices=["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"], help="Whisper model size")
+    p_an.add_argument("--max-words", type=int, default=4, help="Max words per subtitle cue (default 4 for 1-line Reels)")
+    p_an.add_argument("--max-chars", type=int, default=28, help="Max characters per subtitle cue (default 28)")
+    p_an.add_argument("--max-lines", type=int, default=1, help="Max lines tag per spoken cue (default 1)")
+    p_an.add_argument("--silence-db", type=float, default=-34.0, help="FFmpeg silencedetect threshold in dB (default -34)")
+    p_an.add_argument("--min-silence", type=float, default=0.85, help="Minimum silence gap in seconds (default 0.85)")
+    p_an.add_argument("--no-transcribe", action="store_true", help="Skip Whisper transcription (for silent B-roll)")
+    p_an.add_argument("--output", "-o", default=None, help="Optional path to save full analysis JSON")
+    p_an.add_argument("--srt", default=None, help="Optional path to save .srt")
+    p_an.set_defaults(func=cmd_analyze)
 
     # transcribe
     p_tr = sub.add_parser("transcribe", help="Transcribe Romanian speech from video or Timeline JSON into subtitles & .srt")
@@ -1875,46 +1961,13 @@ def build_parser():
     p_tr.add_argument("--language", "-l", default="ro", help="Language code ('ro', 'en', 'auto')")
     p_tr.add_argument("--model", "-m", default="large-v3-turbo", choices=["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"], help="Whisper model size")
     p_tr.add_argument("--style", "-s", default="clean_minimal", choices=SUBTITLE_STYLES, help="Subtitle visual style")
+    p_tr.add_argument("--max-words", type=int, default=4, help="Max words per cue (default 4)")
+    p_tr.add_argument("--max-chars", type=int, default=28, help="Max chars per cue (default 28)")
+    p_tr.add_argument("--max-lines", type=int, default=1, help="Max lines per cue (default 1)")
+    p_tr.add_argument("--full", action="store_true", help="Include full per-word timestamps in stdout JSON")
     p_tr.add_argument("--output", "-o", default=None, help="Optional output JSON path")
     p_tr.add_argument("--srt", default=None, help="Optional output .srt path")
     p_tr.set_defaults(func=cmd_transcribe)
-
-    # analyze-audio
-    p_aud = sub.add_parser("analyze-audio", help="Extract BPM and beat/onset timestamps from an audio/video file")
-    p_aud.add_argument("--input", "-i", required=True, help="Input audio or video file")
-    p_aud.add_argument("--output", "-o", help="Optional path to save beat analysis JSON")
-    p_aud.set_defaults(func=cmd_analyze_audio)
-
-    # animate-photo
-    p_anim = sub.add_parser("animate-photo", help="Animate a single photo with 2.5D/3D Parallax or Ken Burns")
-    p_anim.add_argument("--input", "-i", required=True, help="Input photo (.HEIC, .JPG, .PNG, .WEBP)")
-    p_anim.add_argument("--output", "-o", required=True, help="Output .mp4 path")
-    p_anim.add_argument(
-        "--effect",
-        default="parallax_push",
-        choices=[
-            "parallax_push",
-            "parallax_orbit",
-            "3d_zoom",
-            "parallax_pop",
-            "3d_funny_bounce",
-            "dolly_vertigo",
-            "cinematic_3d_floating",
-            "ken_burns_in",
-            "ken_burns_out",
-            "pan_right",
-            "pan_left",
-            "pan_up",
-            "static",
-        ],
-        help="Animation effect",
-    )
-    p_anim.add_argument("--duration", type=float, default=3.0, help="Duration in seconds")
-    p_anim.add_argument("--resolution", default="9:16", help="Preset ('9:16', '16:9', '4k', 'source', or 'WxH')")
-    p_anim.add_argument("--fps", default="60", help="Framerate ('24', '30', '60', 'source')")
-    p_anim.add_argument("--fit-mode", default="smart_crop", choices=["smart_crop", "blur_pad", "editorial_card", "contain"])
-    p_anim.add_argument("--color-grade", default=None, help="Optional color grade preset")
-    p_anim.set_defaults(func=cmd_animate_photo)
 
     # render
     p_ren = sub.add_parser("render", help="Render a full timeline JSON project (or fast slice via --around) with auto-validation")
@@ -1931,31 +1984,6 @@ def build_parser():
         help="Override export quality profile: 'master_max' (default, CRF 15 slow max 80M AAC 320k) or 'instagram_max' (CRF 17 medium max 18M AAC 192k)",
     )
     p_ren.set_defaults(func=cmd_render)
-
-    # create-reel
-    p_cr = sub.add_parser("create-reel", help="Generate an Instagram-ready Timeline JSON from raw media (and optionally render)")
-    p_cr.add_argument("--inputs", "-i", nargs="+", required=True, help="Ordered list of input photos/videos")
-    p_cr.add_argument("--preset", "-p", default="reel_travel", choices=["reel_travel", "reel_talking_head", "post_4x5", "post_1x1", "editorial_4x5", "editorial_reel"], help="Instagram preset")
-    p_cr.add_argument("--output-timeline", "-t", required=True, help="Output timeline JSON path")
-    p_cr.add_argument("--render", "-o", default=None, help="Optional output .mp4 path to render immediately")
-    p_cr.add_argument("--preview", action="store_true", help="When --render is set, render in fast preview mode")
-    p_cr.add_argument("--music", "-m", default=None, help="Optional background music file (.mp3/.wav/.m4a)")
-    p_cr.add_argument("--beat-sync", action="store_true", help="Snap clip durations to music beats")
-    p_cr.add_argument("--auto-subtitles", action="store_true", help="Enable automatic Romanian Whisper subtitles")
-    p_cr.add_argument("--resolution", default=None, help="Override preset resolution (e.g. '9:16', '4:5', '1:1')")
-    p_cr.add_argument("--fps", default=None, help="Override preset fps (e.g. '30', '60')")
-    p_cr.add_argument("--color-grade", default=None, help="Override preset color grade")
-    p_cr.add_argument("--subtitle-style", default=None, choices=SUBTITLE_STYLES, help="Override subtitle style")
-    p_cr.add_argument("--fit-mode", default=None, choices=["smart_crop", "blur_pad", "editorial_card", "contain"], help="Override fit mode")
-    p_cr.add_argument("--title", default=None, help="Optional opening title hook overlay on first clip")
-    p_cr.add_argument("--subtitle", default=None, help="Optional opening subtitle badge on first clip")
-    p_cr.add_argument(
-        "--quality-profile",
-        default="master_max",
-        choices=list(EXPORT_QUALITY_PROFILES.keys()),
-        help="Export quality profile: 'master_max' (default) or 'instagram_max'",
-    )
-    p_cr.set_defaults(func=cmd_create_reel)
 
     # validate
     p_val = sub.add_parser("validate", help="Generate visual contact sheet & quality report for a rendered video")
@@ -1987,6 +2015,13 @@ def build_parser():
     p_pa.add_argument("--render-slice", default=None, help="Optional output .mp4 path to immediately render a 2.5s preview slice around --at")
     p_pa.add_argument("--window", type=float, default=2.5, help="Slice window duration when --render-slice is used (default 2.5)")
     p_pa.set_defaults(func=cmd_patch_at)
+
+    # clean-cache
+    p_cc = sub.add_parser("clean-cache", help="Prune old or excess normalized video cache files in models/norm_clips")
+    p_cc.add_argument("--max-mb", type=float, default=2048.0, help="Max cache size in MB (default 2048)")
+    p_cc.add_argument("--max-days", type=float, default=14.0, help="Max file age in days (default 14)")
+    p_cc.add_argument("--all", action="store_true", help="Clear all files in models/norm_clips")
+    p_cc.set_defaults(func=cmd_clean_cache)
 
     return p
 

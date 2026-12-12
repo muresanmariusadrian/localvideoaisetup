@@ -256,8 +256,9 @@ def snap_clips_to_beats(clips, audio_path, audio_start_sec=0.0, target_clip_dur=
     return updated, beat_info
 
 
-def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=None):
-    """Decodes an audio or video file's audio stream into (left_f32, right_f32) numpy arrays at `sr` Hz.
+def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=None, speed_factor=1.0):
+    """Decodes an audio or video file's audio stream directly into (left_f32, right_f32) numpy arrays at `sr` Hz.
+    Supports lossless direct trim from original camera files (avoiding double lossy AAC compression).
     Returns (None, None) if the file has no audio stream."""
     if not media_path or not os.path.exists(media_path):
         return None, None
@@ -269,8 +270,10 @@ def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=No
     cmd += ["-i", media_path]
     if duration_sec is not None and duration_sec > 0:
         cmd += ["-t", f"{duration_sec:.3f}"]
+    cmd += ["-vn"]
+    if abs(float(speed_factor) - 1.0) > 0.01 and 0.5 <= float(speed_factor) <= 2.0:
+        cmd += ["-af", f"atempo={float(speed_factor):.4f}"]
     cmd += [
-        "-vn",
         "-ac", "2",
         "-ar", str(sr),
         "-f", "s16le",
@@ -390,8 +393,17 @@ def build_timeline_master_audio(
         vol = float(seg.get("volume", 1.0))
         if vol <= 0.001:
             continue
-        norm_path = seg.get("norm_path")
-        l_arr, r_arr = decode_stereo_pcm(norm_path, sr=SAMPLE_RATE)
+        src_path = seg.get("source_path") or seg.get("norm_path")
+        src_start = float(seg.get("source_start_sec", 0.0)) if seg.get("source_path") else 0.0
+        src_dur = seg.get("source_duration_sec", None) if seg.get("source_path") else None
+        src_speed = float(seg.get("speed_factor", 1.0)) if seg.get("source_path") else 1.0
+        l_arr, r_arr = decode_stereo_pcm(
+            src_path,
+            sr=SAMPLE_RATE,
+            start_sec=src_start,
+            duration_sec=src_dur,
+            speed_factor=src_speed,
+        )
         if l_arr is None or l_arr.size == 0:
             continue
 
@@ -694,15 +706,53 @@ def _join_ro_words(word_objs):
     return txt.strip()
 
 
+def detect_audio_silences(media_path, noise_db=-34.0, min_silence_sec=0.45):
+    """Uses FFmpeg's fast native silencedetect filter to find dead-air / pause intervals in a video/audio file.
+    Returns list of {'start_sec', 'end_sec', 'duration_sec'}."""
+    import re
+    if not media_path or not os.path.exists(media_path):
+        return []
+    ffmpeg_exe = get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe,
+        "-hide_banner",
+        "-i", media_path,
+        "-vn",
+        "-af", f"silencedetect=noise={float(noise_db):.1f}dB:d={float(min_silence_sec):.2f}",
+        "-f", "null", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    silences = []
+    cur_start = None
+    for line in (res.stderr or "").splitlines():
+        m_s = re.search(r"silence_start:\s*([0-9.]+)", line)
+        if m_s:
+            cur_start = float(m_s.group(1))
+            continue
+        m_e = re.search(r"silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)", line)
+        if m_e:
+            end_s = float(m_e.group(1))
+            dur_s = float(m_e.group(2))
+            start_s = cur_start if cur_start is not None else max(0.0, end_s - dur_s)
+            silences.append({
+                "start_sec": round(start_s, 2),
+                "end_sec": round(end_s, 2),
+                "duration_sec": round(dur_s, 2),
+            })
+            cur_start = None
+    return silences
+
+
 def transcribe_media_ro(
     media_path,
     language="ro",
     model_size="large-v3-turbo",
-    max_words_per_cue=6,
-    max_chars_per_cue=38,
+    max_words_per_cue=4,
+    max_chars_per_cue=28,
     start_offset_sec=0.0,
     clip_start_sec=0.0,
     clip_duration_sec=None,
+    max_lines=None,
 ):
     """Transcribes Romanian (or any language) speech from a video/audio file using faster-whisper
     with word-level timestamps, and groups words into clean Instagram Reel subtitle cues."""
@@ -741,7 +791,7 @@ def transcribe_media_ro(
             audio_np,
             language=language if language != "auto" else None,
             initial_prompt=ro_prompt,
-            beam_size=5,
+            beam_size=3,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 350, "threshold": 0.35},
             word_timestamps=True,
@@ -799,6 +849,10 @@ def transcribe_media_ro(
                     "words": buf_words,
                 })
 
+        if max_lines is not None:
+            for c in cues:
+                c["max_lines"] = int(max_lines)
+
         return {
             "path": os.path.abspath(media_path),
             "language": getattr(info, "language", language),
@@ -813,3 +867,15 @@ def transcribe_media_ro(
                 os.remove(wav_path)
             except Exception:
                 pass
+
+
+def compact_cues_for_llm(cues):
+    """Returns token-lean cue list (drops per-word timestamp arrays) for LLM stdout summaries."""
+    out = []
+    for c in (cues or []):
+        out.append({
+            "start_sec": c.get("start_sec", 0.0),
+            "end_sec": c.get("end_sec", 0.0),
+            "text": c.get("text", ""),
+        })
+    return out

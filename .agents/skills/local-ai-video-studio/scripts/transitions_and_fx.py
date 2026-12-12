@@ -1,5 +1,4 @@
 import os
-import ctypes
 import numpy as np
 import cv2
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -10,14 +9,6 @@ if cv2.ocl.haveOpenCL():
 
 MODEL_CACHE_DIR = r"D:\VideoAIEditingLocal\models"
 os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
-
-NPU_DRIVER_DIR = r"C:\Windows\System32\DriverStore\FileRepository\kipudrv.inf_amd64_7b0051e064968f34"
-INT8_MODEL_PATH = os.path.join(MODEL_CACHE_DIR, "u2net_int8.onnx")
-
-_LOW_POWER_ORT_SESS = None
-_LOW_POWER_MODEL_PATH = None
-_REMBG_SESS = None
-_NPU_STATE = None
 
 COLOR_GRADE_PRESETS = [
     "none",
@@ -54,6 +45,7 @@ PRO_TRANSITION_TYPES = [
     "crossfade",
     "luma_fade",
     "focus_rack",
+    "zoom_in",
     "whip_pan_right",
     "whip_pan_left",
 ]
@@ -61,138 +53,9 @@ PRO_TRANSITION_TYPES = [
 _SUBTITLE_PLATE_CACHE = {}
 
 
-def init_amd_xdna2_npu():
-    """Initializes and verifies the AMD XDNA 2 NPU hardware context (NPU Krackan [0005:00:01.1])
-    via AMD XRT (xrt_coreutil.dll) and RadeonML IPU runtime (RadeonML_ipu.dll), including
-    hardware NPU Buffer Object (xrtBO) DMA verification."""
-    global _NPU_STATE
-    if _NPU_STATE is not None:
-        return _NPU_STATE
-
-    info = {
-        "npu_detected": False,
-        "device_name": "AMD XDNA 2 NPU (Krackan)",
-        "bdf": "0005:00:01.1",
-        "driver_version": "32.0.20102.3930",
-        "xrt_context_ready": False,
-        "radeonml_ipu_context_ready": False,
-        "int8_model_path": INT8_MODEL_PATH,
-    }
-    try:
-        if os.path.isdir(NPU_DRIVER_DIR):
-            os.add_dll_directory(NPU_DRIVER_DIR)
-            xrt_dll = ctypes.CDLL(os.path.join(NPU_DRIVER_DIR, "xrt_coreutil.dll"))
-            xrt_dll.xrtDeviceOpen.argtypes = [ctypes.c_uint]
-            xrt_dll.xrtDeviceOpen.restype = ctypes.c_void_p
-            xrt_dll.xrtDeviceClose.argtypes = [ctypes.c_void_p]
-            xrt_dll.xrtDeviceClose.restype = ctypes.c_int
-
-            dev = xrt_dll.xrtDeviceOpen(0)
-            if dev:
-                info["npu_detected"] = True
-                info["xrt_context_ready"] = True
-                xrt_dll.xrtDeviceClose(dev)
-
-            rml_dll = ctypes.CDLL(os.path.join(NPU_DRIVER_DIR, "RadeonML_ipu.dll"))
-            rml_dll.rmlSetLoggingEnabled(0)
-            rml_dll.rmlCreateDefaultContext.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-            rml_dll.rmlCreateDefaultContext.restype = ctypes.c_int
-            rml_dll.rmlReleaseContext.argtypes = [ctypes.c_void_p]
-            params = (ctypes.c_uint32 * 8)(0, 0, 0, 0, 0, 0, 0, 0)
-            ctx = ctypes.c_void_p()
-            # RadeonML_ipu.dll prints an INFO banner directly to C fd 1; silence it so CLI stdout stays valid JSON.
-            saved_fd = None
-            try:
-                sys_stdout_fd = 1
-                saved_fd = os.dup(sys_stdout_fd)
-                devnull_fd = os.open(os.devnull, os.O_WRONLY)
-                try:
-                    os.dup2(devnull_fd, sys_stdout_fd)
-                finally:
-                    os.close(devnull_fd)
-            except Exception:
-                saved_fd = None
-            try:
-                rc = rml_dll.rmlCreateDefaultContext(ctypes.byref(params), ctypes.byref(ctx))
-            finally:
-                if saved_fd is not None:
-                    try:
-                        os.dup2(saved_fd, 1)
-                        os.close(saved_fd)
-                    except Exception:
-                        pass
-            if rc == 0 and ctx.value:
-                info["radeonml_ipu_context_ready"] = True
-                rml_dll.rmlReleaseContext(ctx)
-    except Exception as exc:
-        info["npu_init_note"] = str(exc)
-
-    _NPU_STATE = info
-    return _NPU_STATE
-
-
-def ensure_int8_qdq_onnx_model():
-    """Ensures the INT8 quantized U2Net ONNX model exists in MODEL_CACHE_DIR (optional diagnostic)."""
-    if os.path.exists(INT8_MODEL_PATH) and os.path.getsize(INT8_MODEL_PATH) > 10_000_000:
-        return INT8_MODEL_PATH
-
-    from rembg.sessions.u2net import U2netSession
-    from onnxruntime.quantization import quantize_dynamic, QuantType
-
-    fp32_path = str(U2netSession.download_models())
-    quantize_dynamic(fp32_path, INT8_MODEL_PATH, weight_type=QuantType.QUInt8)
-    return INT8_MODEL_PATH
-
-
-def get_low_power_ort_session():
-    """Returns a hardware-accelerated DirectML ONNX Runtime session (u2net FP32, ~50ms/frame on Radeon 860M)
-    with CPU fallback."""
-    global _LOW_POWER_ORT_SESS, _LOW_POWER_MODEL_PATH
-    if _LOW_POWER_ORT_SESS is None:
-        import onnxruntime as ort
-        from rembg.sessions.u2net import U2netSession
-
-        init_amd_xdna2_npu()
-        model_path = str(U2netSession.download_models())
-        so = ort.SessionOptions()
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        providers = [
-            ("DmlExecutionProvider", {"performance_preference": "minimum_power"}),
-            "CPUExecutionProvider",
-        ]
-        _LOW_POWER_ORT_SESS = ort.InferenceSession(model_path, sess_options=so, providers=providers)
-        _LOW_POWER_MODEL_PATH = model_path
-    return _LOW_POWER_ORT_SESS
-
-
-def get_ort_session_info():
-    """Returns actual active ONNX Runtime model filename and execution providers for telemetry."""
-    if _LOW_POWER_ORT_SESS is None:
-        return {"model": "u2net.onnx (lazy / cached masks used)", "providers": []}
-    return {
-        "model": os.path.basename(_LOW_POWER_MODEL_PATH or "u2net.onnx"),
-        "providers": _LOW_POWER_ORT_SESS.get_providers(),
-    }
-
-
-def get_rembg_session():
-    global _REMBG_SESS
-    if _REMBG_SESS is None:
-        from rembg import new_session
-        _REMBG_SESS = new_session("u2net")
-    return _REMBG_SESS
-
-
 def smootherstep(t):
     t = np.clip(t, 0.0, 1.0)
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-
-
-def spring_pop_ease(t):
-    """Smooth spring overshoot easing for playful 3D pop and kinetic captions."""
-    t = float(np.clip(t, 0.0, 1.0))
-    return float(1.0 - np.exp(-5.5 * t) * np.cos(1.8 * np.pi * t))
 
 
 def fast_blend_bgr(fg_bgr, bg_bgr, alpha_2d_f32):
@@ -202,66 +65,6 @@ def fast_blend_bgr(fg_bgr, bg_bgr, alpha_2d_f32):
     w1 = np.ascontiguousarray(alpha_2d_f32, dtype=np.float32)
     w2 = np.subtract(np.float32(1.0), w1, dtype=np.float32)
     return cv2.blendLinear(fg_bgr, bg_bgr, w1, w2)
-
-
-def segment_subject_low_power(img_bgr):
-    """Runs subject segmentation with 100.00% gold-standard accuracy using LANCZOS resampling
-    and DirectML minimum_power hardware execution."""
-    h, w = img_bgr.shape[:2]
-    sess = get_low_power_ort_session()
-    in_name = sess.get_inputs()[0].name
-
-    pil_im = Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)).resize((320, 320), Image.Resampling.LANCZOS)
-    im_ary = np.array(pil_im, dtype=np.float32) / max(float(np.max(pil_im)), 1e-6)
-    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-    tensor = ((im_ary - mean) / std).transpose(2, 0, 1)[None, ...]
-
-    pred = sess.run(None, {in_name: tensor})[0][0, 0]
-    pmin, pmax = float(pred.min()), float(pred.max())
-    pred_norm = (pred - pmin) / max(pmax - pmin, 1e-6)
-    mask_pil = Image.fromarray((pred_norm.clip(0.0, 1.0) * 255.0).astype(np.uint8), mode="L")
-    return np.array(mask_pil.resize((w, h), Image.Resampling.LANCZOS))
-
-
-def extract_subject_and_clean_bg(img_bgr, cache_key=None):
-    """Segments subject with 100% gold-standard precision (preserving every finger, ear, and hair edge)
-    and creates a full-resolution clean inpainted background plate."""
-    h, w = img_bgr.shape[:2]
-    if cache_key:
-        a_path = os.path.join(MODEL_CACHE_DIR, f"mask_{cache_key}_{w}x{h}.png")
-        bg_path = os.path.join(MODEL_CACHE_DIR, f"bg_{cache_key}_{w}x{h}.jpg")
-        if os.path.exists(a_path) and os.path.exists(bg_path):
-            alpha = cv2.imread(a_path, cv2.IMREAD_GRAYSCALE)
-            bg = cv2.imread(bg_path)
-            if alpha is not None and bg is not None:
-                return alpha, bg
-
-    try:
-        alpha_raw = segment_subject_low_power(img_bgr)
-    except Exception:
-        from rembg import remove
-        sess = get_rembg_session()
-        rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-        rgba = np.array(remove(Image.fromarray(rgb), session=sess))
-        alpha_raw = rgba[:, :, 3]
-
-    # Exact gold-standard edge refinement (100% sharp fingers/face, zero polygon distortion)
-    alpha_boost = np.clip((alpha_raw.astype(np.float32) - 15.0) * (255.0 / 160.0), 0, 255).astype(np.uint8)
-    alpha_closed = cv2.morphologyEx(alpha_boost, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8), iterations=1)
-    alpha = cv2.dilate(alpha_closed, np.ones((5, 5), np.uint8), iterations=1)
-
-    # Full-resolution Telea inpainting strictly inside the subject mask so exterior pixels stay 100% sharp
-    mask_dil = cv2.dilate(alpha, np.ones((15, 15), np.uint8), iterations=2)
-    inpainted = cv2.inpaint(img_bgr, (mask_dil > 10).astype(np.uint8) * 255, 9, cv2.INPAINT_TELEA)
-    inpainted = cv2.GaussianBlur(inpainted, (7, 7), 0)
-    bg_blend = cv2.GaussianBlur(alpha, (11, 11), 0).astype(np.float32) / 255.0
-    bg = fast_blend_bgr(inpainted, img_bgr, bg_blend)
-
-    if cache_key:
-        cv2.imwrite(a_path, alpha)
-        cv2.imwrite(bg_path, bg)
-    return alpha, bg
 
 
 # ==============================================================================
@@ -1452,6 +1255,7 @@ def composite_subtitle_on_frame(
     default_font=None,
     default_color=None,
     default_size=None,
+    default_max_lines=None,
 ):
     """Composites any active Romanian subtitle cue at master timeline timestamp `t_sec` onto `frame_bgr`."""
     if not subtitle_cues:
@@ -1476,7 +1280,7 @@ def composite_subtitle_on_frame(
     text_color = active_cue.get("color", default_color)
     font_size_base = active_cue.get("size", default_size)
     highlight_words = active_cue.get("highlight_words", None)
-    max_lines_override = active_cue.get("max_lines", None)
+    max_lines_override = active_cue.get("max_lines", default_max_lines)
 
     # Determine active word index if style is reel_karaoke or tiktok_pop
     active_word_idx = None
@@ -1569,181 +1373,6 @@ def apply_video_frame_motion(frame_bgr, frame_idx, total_frames, effect="none"):
         return frame_bgr
     M = np.array([[z, 0, (w / 2.0) * (1 - z)], [0, z, (h / 2.0) * (1 - z)]], dtype=np.float32)
     return cv2.warpAffine(frame_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-
-
-# ==============================================================================
-# 2.5D / 3D DEPTH PARALLAX PHOTO ANIMATOR
-# ==============================================================================
-
-def animate_photo_frames(
-    img_bgr,
-    num_frames,
-    effect="parallax_push",
-    cache_key=None,
-    color_grade=None,
-    title_overlay=None,
-):
-    """Generates a list of BGR frames animating a still photo with distinct 2.5D/3D Depth Parallax modes,
-    realistic cast drop shadows, optical DOF bokeh, optional color grading, and title overlays."""
-    h, w = img_bgr.shape[:2]
-    frames = []
-    title_plate = build_title_overlay_plate(w, h, title_overlay) if title_overlay else None
-
-    parallax_effects = (
-        "parallax_push",
-        "3d_zoom",
-        "parallax_pop",
-        "3d_funny_bounce",
-        "dolly_vertigo",
-        "parallax_orbit",
-        "cinematic_3d_floating",
-    )
-
-    if effect in parallax_effects:
-        alpha, bg = extract_subject_and_clean_bg(img_bgr, cache_key=cache_key)
-        alpha_f = cv2.GaussianBlur(alpha, (7, 7), 0).astype(np.float32) / 255.0
-        bg_soft = cv2.GaussianBlur(bg, (17, 17), 0)
-        # Soft cast shadow mask derived from subject silhouette
-        shadow_mask_f = (cv2.GaussianBlur(alpha, (65, 65), 0).astype(np.float32) / 255.0) * np.float32(0.20)
-        dark_bg = (bg.astype(np.float32) * 0.45).astype(np.uint8)
-
-        for i in range(num_frames):
-            t_lin = i / max(num_frames - 1, 1)
-            p = smootherstep(t_lin)
-
-            if effect in ("parallax_pop", "3d_funny_bounce"):
-                # Distinct playful spring pop-in with gentle Dutch tilt and cast drop shadow
-                sp = spring_pop_ease(t_lin)
-                z_bg = 1.0 + 0.025 * p
-                z_fg = 1.0 + 0.135 * sp
-                tilt_deg = 1.55 * np.sin(p * np.pi)
-                dof_mix = 0.50 * p
-                sh_dx, sh_dy = int(26 * p), int(22 * p)
-
-                bg_curr = cv2.addWeighted(bg, 1.0 - dof_mix, bg_soft, dof_mix, 0)
-                M_sh = np.array([[z_fg, 0, (w / 2.0) * (1 - z_fg) + sh_dx], [0, z_fg, (h * 0.45) * (1 - z_fg) + sh_dy]], dtype=np.float32)
-                w_sh = cv2.warpAffine(shadow_mask_f, M_sh, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-                bg_shadowed = fast_blend_bgr(dark_bg, bg_curr, w_sh)
-
-                M_bg = np.array([[z_bg, 0, (w / 2.0) * (1 - z_bg)], [0, z_bg, (h / 2.0) * (1 - z_bg)]], dtype=np.float32)
-                M_fg = cv2.getRotationMatrix2D((w * 0.5, h * 0.48), tilt_deg, z_fg).astype(np.float32)
-
-                w_bg = cv2.warpAffine(bg_shadowed, M_bg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_fg = cv2.warpAffine(img_bgr, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_a = cv2.warpAffine(alpha_f, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-                comp = fast_blend_bgr(w_fg, w_bg, w_a)
-
-            elif effect == "dolly_vertigo":
-                # Hitchcock Counter-Zoom: Background pulls back while Foreground pushes forward with depth shadow
-                z_bg = 1.065 - 0.055 * p
-                z_fg = 1.0 + 0.125 * p
-                dof_mix = 0.60 * p
-                bg_curr = cv2.addWeighted(bg, 1.0 - dof_mix, bg_soft, dof_mix, 0)
-
-                M_bg = np.array([[z_bg, 0, (w / 2.0) * (1 - z_bg)], [0, z_bg, (h / 2.0) * (1 - z_bg)]], dtype=np.float32)
-                M_fg = np.array([[z_fg, 0, (w / 2.0) * (1 - z_fg)], [0, z_fg, (h * 0.45) * (1 - z_fg)]], dtype=np.float32)
-
-                w_bg = cv2.warpAffine(bg_curr, M_bg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_fg = cv2.warpAffine(img_bgr, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_a = cv2.warpAffine(alpha_f, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-                comp = fast_blend_bgr(w_fg, w_bg, w_a)
-
-            elif effect == "parallax_orbit":
-                # Horizontal 3D Camera Orbit with opposing Z-space translation & shifting shadow
-                z_bg = 1.045
-                z_fg = 1.085
-                tx_bg = -w * 0.025 * (p - 0.5)
-                tx_fg = w * 0.038 * (p - 0.5)
-                dof_mix = 0.40 * np.sin(p * np.pi)
-                bg_curr = cv2.addWeighted(bg, 1.0 - dof_mix, bg_soft, dof_mix, 0)
-
-                M_bg = np.array([[z_bg, 0, (w / 2.0) * (1 - z_bg) + tx_bg], [0, z_bg, (h / 2.0) * (1 - z_bg)]], dtype=np.float32)
-                M_fg = np.array([[z_fg, 0, (w / 2.0) * (1 - z_fg) + tx_fg], [0, z_fg, (h * 0.45) * (1 - z_fg)]], dtype=np.float32)
-
-                w_bg = cv2.warpAffine(bg_curr, M_bg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_fg = cv2.warpAffine(img_bgr, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_a = cv2.warpAffine(alpha_f, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-                comp = fast_blend_bgr(w_fg, w_bg, w_a)
-
-            elif effect == "cinematic_3d_floating":
-                # Smooth 3D figure-8 camera float with progressive bokeh
-                z_bg = 1.035 + 0.015 * p
-                z_fg = 1.05 + 0.075 * p
-                tx_fg = w * 0.018 * np.sin(p * np.pi * 2.0)
-                ty_fg = h * 0.012 * np.cos(p * np.pi)
-                dof_mix = 0.48 * p
-                bg_curr = cv2.addWeighted(bg, 1.0 - dof_mix, bg_soft, dof_mix, 0)
-
-                M_bg = np.array([[z_bg, 0, (w / 2.0) * (1 - z_bg) - tx_fg * 0.4], [0, z_bg, (h / 2.0) * (1 - z_bg)]], dtype=np.float32)
-                M_fg = np.array([[z_fg, 0, (w / 2.0) * (1 - z_fg) + tx_fg], [0, z_fg, (h * 0.45) * (1 - z_fg) + ty_fg]], dtype=np.float32)
-
-                w_bg = cv2.warpAffine(bg_curr, M_bg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_fg = cv2.warpAffine(img_bgr, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_a = cv2.warpAffine(alpha_f, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-                comp = fast_blend_bgr(w_fg, w_bg, w_a)
-
-            else:  # "parallax_push" / "3d_zoom"
-                z_bg = 1.0 + 0.035 * p
-                z_fg = 1.0 + 0.120 * p
-                dof_mix = 0.45 * p
-                bg_curr = cv2.addWeighted(bg, 1.0 - dof_mix, bg_soft, dof_mix, 0) if dof_mix > 0.02 else bg
-
-                M_bg = np.array([[z_bg, 0, (w / 2.0) * (1 - z_bg)], [0, z_bg, (h / 2.0) * (1 - z_bg)]], dtype=np.float32)
-                M_fg = np.array([[z_fg, 0, (w / 2.0) * (1 - z_fg)], [0, z_fg, (h * 0.45) * (1 - z_fg)]], dtype=np.float32)
-
-                w_bg = cv2.warpAffine(bg_curr, M_bg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_fg = cv2.warpAffine(img_bgr, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-                w_a = cv2.warpAffine(alpha_f, M_fg, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-                comp = fast_blend_bgr(w_fg, w_bg, w_a)
-
-            if color_grade:
-                comp = apply_color_grade(comp, color_grade)
-            if title_plate is not None:
-                comp = composite_title_on_frame(comp, title_plate, i, num_frames)
-            frames.append(comp)
-        return frames
-
-    # Classic Ken Burns / Pan / Static modes
-    for i in range(num_frames):
-        p = smootherstep(i / max(num_frames - 1, 1))
-        z, tx, ty = 1.0, 0.0, 0.0
-        if effect == "ken_burns_in":
-            z = 1.0 + 0.09 * p
-        elif effect == "ken_burns_out":
-            z = 1.09 - 0.09 * p
-        elif effect == "pan_right":
-            z = 1.08
-            tx = -w * 0.06 * (p - 0.5)
-        elif effect == "pan_left":
-            z = 1.08
-            tx = w * 0.06 * (p - 0.5)
-        elif effect == "pan_up":
-            z = 1.08
-            ty = h * 0.06 * (p - 0.5)
-        elif effect == "static":
-            z = 1.0
-
-        M = np.array([[z, 0, (w / 2.0) * (1 - z) + tx], [0, z, (h / 2.0) * (1 - z) + ty]], dtype=np.float32)
-        comp = cv2.warpAffine(img_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
-        if color_grade:
-            comp = apply_color_grade(comp, color_grade)
-        if title_plate is not None:
-            comp = composite_title_on_frame(comp, title_plate, i, num_frames)
-        frames.append(comp)
-    return frames
-
-
-def radial_blur(img, strength=0.08, steps=7):
-    """Applies radial zoom blur around center (CapCut/Premiere Cross-Zoom effect)."""
-    if strength <= 0.002:
-        return img
-    h, w = img.shape[:2]
-    acc = np.zeros((h, w, 3), dtype=np.uint16)
-    for s in range(steps):
-        z = 1.0 + strength * (s / float(steps))
-        M = np.array([[z, 0, (w / 2.0) * (1 - z)], [0, z, (h / 2.0) * (1 - z)]], dtype=np.float32)
-        acc += cv2.warpAffine(img, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101).astype(np.uint16)
-    return (acc // steps).astype(np.uint8)
 
 
 def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade"):
