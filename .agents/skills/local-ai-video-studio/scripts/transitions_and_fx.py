@@ -1279,6 +1279,49 @@ def build_speed_ramp_mapping(src_frames, src_fps, target_fps, speed_ramp_cfg):
     return mapping
 
 
+def build_image_overlay_plate(w, h, image_path, y_pct=10.0, width_pct=82.0, corner_radius=20):
+    """Renders and caches a floating rounded image card (bgr, alpha_f32) with soft drop shadow."""
+    if not image_path or not os.path.exists(image_path):
+        return None
+    yp = float(np.clip(float(y_pct if y_pct is not None else 10.0), 4.0, 92.0))
+    wp = float(np.clip(float(width_pct if width_pct is not None else 82.0), 15.0, 96.0))
+    cr = int(max(0, corner_radius))
+    cache_key = ("img_ov", w, h, os.path.abspath(image_path), round(yp, 2), round(wp, 2), cr)
+    if cache_key in _SUBTITLE_PLATE_CACHE:
+        return _SUBTITLE_PLATE_CACHE[cache_key]
+
+    src_im = Image.open(image_path).convert("RGBA")
+    card_w = max(int(round(w * (wp / 100.0))), 64)
+    card_h = max(int(round(src_im.height * (card_w / float(max(src_im.width, 1))))), 32)
+    card_im = src_im.resize((card_w, card_h), Image.Resampling.LANCZOS)
+
+    # Rounded corner mask
+    mask = Image.new("L", (card_w, card_h), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=cr, fill=255)
+    card_im.putalpha(mask)
+
+    # Full-frame RGBA canvas with soft drop shadow
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    x0 = (w - card_w) // 2
+    y0 = int(round(h * (yp / 100.0))) - card_h // 2
+    y0 = max(16, min(h - card_h - 16, y0))
+
+    shadow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(shadow_layer)
+    sdraw.rounded_rectangle([x0, y0 + 10, x0 + card_w - 1, y0 + card_h + 9], radius=cr, fill=(0, 0, 0, 155))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=16))
+    canvas = Image.alpha_composite(canvas, shadow_layer)
+    canvas.alpha_composite(card_im, (x0, y0))
+
+    arr = np.array(canvas)
+    bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR)
+    alpha = (arr[:, :, 3].astype(np.float32) / 255.0)
+    plate = (bgr, alpha)
+    _SUBTITLE_PLATE_CACHE[cache_key] = plate
+    return plate
+
+
 def composite_subtitle_on_frame(
     frame_bgr,
     t_sec,
@@ -1302,67 +1345,80 @@ def composite_subtitle_on_frame(
     out_frame = frame_bgr
     h, w = out_frame.shape[:2]
     for active_cue in active_cues:
+        img_path = active_cue.get("image_path")
         text = active_cue.get("text", "")
-        if not text:
+        if not text and not img_path:
             continue
-
-        style = str(active_cue.get("style") or default_style or "clean_minimal").lower().strip()
-        position = str(active_cue.get("position") or default_position or "bottom").lower().strip()
-        y_pct = active_cue.get("y_pct", default_y_pct)
-        font_name = active_cue.get("font", default_font)
-        if active_cue.get("bold") and font_name:
-            fk = str(font_name).lower().strip()
-            if f"{fk}_bold" in SUBTITLE_FONTS:
-                font_name = f"{fk}_bold"
-        text_color = active_cue.get("color", default_color)
-        font_size_base = active_cue.get("size", default_size)
-        highlight_words = active_cue.get("highlight_words", None)
-        max_lines_override = active_cue.get("max_lines", default_max_lines)
-
-        # Determine active word index if style is reel_karaoke or tiktok_pop
-        active_word_idx = None
-        words_list = text.split()
-        if style in ("reel_karaoke", "tiktok_pop") and len(words_list) > 1:
-            cue_words = active_cue.get("words")
-            if isinstance(cue_words, list) and len(cue_words) == len(words_list):
-                for wi, w_info in enumerate(cue_words):
-                    if float(w_info.get("start_sec", 0.0)) <= t_sec <= float(w_info.get("end_sec", 999.0)) + 0.08:
-                        active_word_idx = wi
-                        break
-            if active_word_idx is None:
-                dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.1)
-                rel_p = np.clip((t_sec - active_cue["start_sec"]) / dur, 0.0, 0.999)
-                active_word_idx = int(rel_p * len(words_list))
 
         dur = max(active_cue["end_sec"] - active_cue["start_sec"], 0.15)
         anim = str(active_cue.get("animation") or "").lower().strip()
-        reveal_chars = None
-        show_cursor = False
-        if anim == "typewriter_drop":
-            elapsed = max(0.0, t_sec - active_cue["start_sec"])
-            type_dur = float(active_cue.get("type_duration_sec", min(dur * 0.72, 1.9)))
-            total_ch = max(len(text), 1)
-            reveal_chars = max(1, min(total_ch, int(round((elapsed / max(type_dur, 0.12)) * total_ch))))
-            show_cursor = (elapsed < type_dur + 0.30) and (elapsed < type_dur or (int(elapsed * 6.0) % 2 == 0))
 
-        plate = build_subtitle_plate(
-            w,
-            h,
-            text,
-            style=style,
-            position=position,
-            active_word_idx=active_word_idx,
-            highlight_words=highlight_words,
-            y_pct=y_pct,
-            font_name=font_name,
-            text_color=text_color,
-            font_size_base=font_size_base,
-            max_lines_override=max_lines_override,
-            reveal_chars=reveal_chars,
-            show_cursor=show_cursor,
-        )
-        if plate is None:
-            continue
+        if img_path:
+            plate = build_image_overlay_plate(
+                w,
+                h,
+                img_path,
+                y_pct=active_cue.get("y_pct", 10.0),
+                width_pct=active_cue.get("width_pct", 82.0),
+                corner_radius=int(active_cue.get("corner_radius", 20)),
+            )
+            if plate is None:
+                continue
+        else:
+            style = str(active_cue.get("style") or default_style or "clean_minimal").lower().strip()
+            position = str(active_cue.get("position") or default_position or "bottom").lower().strip()
+            y_pct = active_cue.get("y_pct", default_y_pct)
+            font_name = active_cue.get("font", default_font)
+            if active_cue.get("bold") and font_name:
+                fk = str(font_name).lower().strip()
+                if f"{fk}_bold" in SUBTITLE_FONTS:
+                    font_name = f"{fk}_bold"
+            text_color = active_cue.get("color", default_color)
+            font_size_base = active_cue.get("size", default_size)
+            highlight_words = active_cue.get("highlight_words", None)
+            max_lines_override = active_cue.get("max_lines", default_max_lines)
+
+            # Determine active word index if style is reel_karaoke or tiktok_pop
+            active_word_idx = None
+            words_list = text.split()
+            if style in ("reel_karaoke", "tiktok_pop") and len(words_list) > 1:
+                cue_words = active_cue.get("words")
+                if isinstance(cue_words, list) and len(cue_words) == len(words_list):
+                    for wi, w_info in enumerate(cue_words):
+                        if float(w_info.get("start_sec", 0.0)) <= t_sec <= float(w_info.get("end_sec", 999.0)) + 0.08:
+                            active_word_idx = wi
+                            break
+                if active_word_idx is None:
+                    rel_p = np.clip((t_sec - active_cue["start_sec"]) / max(dur, 0.1), 0.0, 0.999)
+                    active_word_idx = int(rel_p * len(words_list))
+
+            reveal_chars = None
+            show_cursor = False
+            if anim == "typewriter_drop":
+                elapsed = max(0.0, t_sec - active_cue["start_sec"])
+                type_dur = float(active_cue.get("type_duration_sec", min(dur * 0.72, 1.9)))
+                total_ch = max(len(text), 1)
+                reveal_chars = max(1, min(total_ch, int(round((elapsed / max(type_dur, 0.12)) * total_ch))))
+                show_cursor = (elapsed < type_dur + 0.30) and (elapsed < type_dur or (int(elapsed * 6.0) % 2 == 0))
+
+            plate = build_subtitle_plate(
+                w,
+                h,
+                text,
+                style=style,
+                position=position,
+                active_word_idx=active_word_idx,
+                highlight_words=highlight_words,
+                y_pct=y_pct,
+                font_name=font_name,
+                text_color=text_color,
+                font_size_base=font_size_base,
+                max_lines_override=max_lines_override,
+                reveal_chars=reveal_chars,
+                show_cursor=show_cursor,
+            )
+            if plate is None:
+                continue
 
         s_bgr, s_alpha = plate
         if anim in ("drop_from_top", "typewriter_drop"):

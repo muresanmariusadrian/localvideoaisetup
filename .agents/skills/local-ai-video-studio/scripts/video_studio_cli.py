@@ -1332,7 +1332,7 @@ def cmd_render(args):
                 has_top_level_subs = True
     if isinstance(tl.get("subtitles"), list) and len(tl["subtitles"]) > 0:
         for sc in tl["subtitles"]:
-            if isinstance(sc, dict) and sc.get("text"):
+            if isinstance(sc, dict) and (sc.get("text") or sc.get("image_path")):
                 subtitle_cues.append(dict(sc))
                 has_top_level_subs = True
 
@@ -1458,7 +1458,8 @@ def cmd_render(args):
         slice_expected_frames = max(total_expected_frames, 1)
 
     has_music = bool(audio_cfg and isinstance(audio_cfg, dict) and audio_cfg.get("path") and os.path.exists(audio_cfg.get("path", "")))
-    needs_audio_mux = has_music or bool(clip_audio_segments) or (enable_sfx and len(clips) > 1)
+    has_sfx_events = bool(tl.get("sfx_events"))
+    needs_audio_mux = has_music or bool(clip_audio_segments) or has_sfx_events or (enable_sfx and len(clips) > 1)
     video_target_path = args.output if not needs_audio_mux else args.output + ".video_only.mp4"
 
     transition_log = []
@@ -1487,11 +1488,13 @@ def cmd_render(args):
             in_win = (not is_slice) or (win_start_frame <= abs_frame_idx < win_end_frame)
             if in_win:
                 t_now = abs_frame_idx / float(target_fps)
-                if zoom_moments:
+                pre_zooms = [z for z in zoom_moments if not z.get("after_subtitles")] if zoom_moments else []
+                post_zooms = [z for z in zoom_moments if z.get("after_subtitles")] if zoom_moments else []
+                if pre_zooms:
                     if detected_face_xy is None:
                         fallback_xy = first_meta.get("auto_focus_xy") or (0.5, 0.38)
                         detected_face_xy = detect_face_center_norm(frm, fallback_xy=fallback_xy)
-                    frm = apply_zoom_moments(frm, t_now, zoom_moments, default_focus_xy=detected_face_xy)
+                    frm = apply_zoom_moments(frm, t_now, pre_zooms, default_focus_xy=detected_face_xy)
                 if subtitle_cues:
                     frm = composite_subtitle_on_frame(
                         frm,
@@ -1505,6 +1508,8 @@ def cmd_render(args):
                         default_size=global_sub_size,
                         default_max_lines=global_sub_max_lines,
                     )
+                if post_zooms:
+                    frm = apply_zoom_moments(frm, t_now, post_zooms, default_focus_xy=(0.5, 0.48))
                 # Optional cinema intro fade-in from black / outro fade-out to black
                 fade_gain = 1.0
                 if fade_in_frames > 0 and abs_frame_idx < fade_in_frames:
@@ -1665,7 +1670,7 @@ def cmd_render(args):
             srt_export_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}.ro.srt")
         else:
             srt_export_path = os.path.splitext(args.output)[0] + ".ro.srt"
-        write_srt_file(subtitle_cues, srt_export_path)
+        write_srt_file([c for c in subtitle_cues if c.get("text")], srt_export_path)
 
     cover_path = None
     if (bool(tl.get("export_cover", False)) or getattr(args, "cover", False)) and not is_slice:
