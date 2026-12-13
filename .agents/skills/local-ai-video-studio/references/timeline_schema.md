@@ -14,6 +14,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 | `color_adjust` | object | `{}` | `temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); `denoise` (`1..50` chroma-only, `>50` light luma), `sharpen` (`0..100` luma-only), `dehaze` (`0..100`). Pass `{}` to clear preset defaults. |
 | `fade_in_sec` / `fade_out_sec` | float | `0.0` | Smooth S-curve cinema fade-in/out from/to black |
 | `loudnorm` | bool | `true` | Normalizes master stereo audio to `-14 LUFS` / `-1.5 dBTP` |
+| `stabilize` | bool/str/obj | `false` | Cinema L1 Optimal-Path optical stabilization (`true`/`"cinema"` = `1.10×`, `"gentle"` = `1.06×`, `"strong"` = `1.14×`, `"tripod"` = `1.12×` lock-down, or `{"mode":"cinema","crop_scale":1.10}`). Can also be set per clip. |
 | `audio` | object | `null` | Optional music: `{"path": "...", "volume": 0.35, "duck_under_video_audio": true}` |
 | `questions` | array | `[]` | High-level on-screen questions — auto-generates Georgia `typewriter_drop` header + voice mute + Cherry MX Blue keyboard SFX: `[{"start_sec": 0.42, "end_sec": 2.95, "text": "Ce facem pentru imunitate?"}]` (optional: `mute_voice`, `sfx`, `y_pct`, `size`, `font`, `type_duration_sec`, `sfx_offset_sec`, `sfx_volume`) |
 | `subtitle_style` | string | `"clean_minimal"` | `"clean_minimal"` (no box, soft shadow), `"instagram_clean"`, `"reel_karaoke"`, `"cinema_yellow"` |
@@ -44,6 +45,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 | `focus_xy` | `[x,y]`/`"auto"` | `"auto"` | Normalized focal center |
 | `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
 | `color_adjust` | object | *(inherits global)* | Optional per-clip tone override |
+| `stabilize` | bool/str/obj | *(inherits global)* | Optional per-clip Cinema L1 optical stabilization (`"cinema"`, `"gentle"`, `"strong"`, `"tripod"`, or `{"mode":"cinema","crop_scale":1.10}`) |
 
 ## Minimal Example (Preset + On-Screen Question + Multi-Focal Cuts)
 ```json

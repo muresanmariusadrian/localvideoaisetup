@@ -37,6 +37,7 @@ At startup, [studio_platform.py](.agents/skills/local-ai-video-studio/scripts/st
 - **Folder Layout**:
   - `<MediaRoot>/{DD_MM_YYYY}/Video/` — Raw Sony `.MP4` / iPhone `.MOV` clips
   - `<MediaRoot>/EditateVideo/` — Final approved `.mp4` exports from this studio (keep clean: QC sheets & `.ro.srt` stay in `exports/`)
+- **On-Demand Sharing (`FAMSHARING`)**: **Never upload automatically.** Only when the user explicitly asks to share/upload a video to `FAMSHARING`, upload it to the existing **`FAMSHARING`** shared album on Google Photos (`https://photos.google.com`) via the built-in browser agent (staging the `.mp4` in `<Artifact Directory Path>/browser_sandbox/uploads/` first).
 
 ---
 

@@ -150,14 +150,38 @@ def normalize_video_clip(
     focus_xy=None,
     encoder="libx264",
     crop_scale=1.0,
+    stabilize=None,
 ):
     """Normalizes a video clip to constant-framerate (CFR) Rec.709 SDR video-only intermediate
-    at (target_w, target_h) and target_fps, honoring lossless 4K crop_scale and focus_xy."""
+    at (target_w, target_h) and target_fps, honoring lossless 4K crop_scale, focus_xy, and
+    optional Cinema L1 Optimal-Path optical stabilization."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     if os.path.exists(output_path) and os.path.getsize(output_path) > 4096:
         return output_path
 
     meta = inspect_media(input_path, detect_focus=(focus_xy is None or focus_xy == "auto"))
+
+    if stabilize:
+        from optical_stabilizer import parse_stabilize_config, stabilize_and_normalize_clip
+        stab_cfg = parse_stabilize_config(stabilize)
+        if stab_cfg and fit_mode == "smart_crop":
+            stabilize_and_normalize_clip(
+                input_path=input_path,
+                output_path=output_path,
+                meta=meta,
+                target_w=target_w,
+                target_h=target_h,
+                target_fps=target_fps,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                speed_factor=speed_factor,
+                focus_xy=focus_xy,
+                encoder=encoder,
+                crop_scale=crop_scale,
+                stabilize_cfg=stab_cfg,
+            )
+            return output_path
+
     ffmpeg_exe = get_ffmpeg_exe()
 
     vf_parts = []

@@ -37,6 +37,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    ./studio render --timeline "projects/<name>.json"
    ```
    - Fast iteration: use `--preview` (50% res, OS hardware encoder: `h264_amf` on Windows / `h264_videotoolbox` on macOS), `--around <sec> --window 2.5`, or `patch-at --at <sec>`.
+   - One-shot optical stabilization (Cinema L1 Optimal-Path, zero black borders — best on **50fps/60fps** handheld clips; keep 25fps for tripod/static shots): `./studio stabilize --input "<clip.mp4>" --mode cinema --crop-scale 1.10` (or add `"stabilize": "cinema"` in timeline JSON).
    - Confirm `validation.passed == true` and `black_frames_count == 0`, then inspect `exports/<name>_validation_contact_sheet.jpg` with `read_file` before replying.
 
 ## Studio Style Rules
@@ -50,3 +51,4 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
   - Spoken subtitles: `segoe` Regular `#FFFFFF` size `46`, 1 line (`subtitle_max_lines: 1`, 3–4 words/cue), `subtitle_y_pct: 49` on `1.16×+` zoom or `55–57` on `1.0×` wide framing.
   - Indoor artificial-light grade: keep `denoise <= 50` (chroma-only, zero luma blur) + subtle luma-only `sharpen: 40–45`, tame highlights (`-24..-30`), lift shadows (`+10..14`).
   - Branded Cover Photo (when requested): `tools/generate_alexandra_cover.py --input <video> --timestamp <sec> --output <jpg> --top-text "<Black Tilted +3°>" --bottom-lines "<Green Line 1>" "<Green Line 2>"`.
+- **Google Photos Sharing (`FAMSHARING`)**: Never upload automatically. Only when explicitly requested by the user, stage the target `.mp4` into `<Artifact Directory Path>/browser_sandbox/uploads/` and delegate to the built-in `browser` subagent to upload it to the existing **`FAMSHARING`** shared album on `https://photos.google.com`.

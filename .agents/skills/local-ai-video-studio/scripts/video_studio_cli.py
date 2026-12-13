@@ -60,6 +60,14 @@ from audio_engine import (
     write_srt_file,
     parse_srt_file,
 )
+from optical_stabilizer import (
+    HAS_SCIPY_LP,
+    STABILIZE_MODES,
+    parse_stabilize_config,
+    stabilize_cache_tag,
+    extract_camera_motion,
+    compute_shake_metrics,
+)
 
 NORM_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "norm_clips")
 os.makedirs(NORM_CACHE_DIR, exist_ok=True)
@@ -79,13 +87,16 @@ def compute_norm_cache_path(
     fit_mode,
     focus_xy,
     ffmpeg_crop_scale=1.0,
+    stabilize=None,
 ):
     """Canonical cache path generator shared by prepare_clip_stream and _estimate_clip_info."""
     dur_val = float(duration_sec) if duration_sec is not None else None
+    stab_tag = stabilize_cache_tag(stabilize)
+    stab_suffix = f"_{stab_tag}" if stab_tag != "nostab" else ""
     key = (
         f"{os.path.abspath(path)}_{int(mtime)}_{float(start_sec)}_{dur_val}_"
         f"{float(norm_speed)}_{int(target_w)}x{int(target_h)}_{int(norm_fps)}_"
-        f"{fit_mode}_{focus_xy}_{float(ffmpeg_crop_scale):.3f}_v4_vidonly"
+        f"{fit_mode}_{focus_xy}_{float(ffmpeg_crop_scale):.3f}{stab_suffix}_v4_vidonly"
     )
     norm_name = hashlib.md5(key.encode("utf-8")).hexdigest()[:14]
     return os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
@@ -338,6 +349,9 @@ def cmd_doctor(args):
         "fonts_resolved": {k: resolve_font_path(k) for k in ("segoe", "georgia", "bahnschrift", "arial")},
         "pro_transitions": PRO_TRANSITION_TYPES,
         "subtitle_styles": SUBTITLE_STYLES,
+        "optical_stabilizer_ready": True,
+        "optical_stabilizer_solver": "scipy_highs_l1" if HAS_SCIPY_LP else "gaussian_fallback",
+        "stabilize_modes": sorted(STABILIZE_MODES.keys()),
         "romanian_whisper_ready": True,
     }
     if args.output:
@@ -724,7 +738,7 @@ class FFmpegFramePipe:
             raise RuntimeError(f"FFmpeg encoding failed (exit {ret}): {stderr_bytes.decode('utf-8', errors='replace')}")
 
 
-def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_grade=None, global_color_adjust=None, encoder="libx264"):
+def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_grade=None, global_color_adjust=None, global_stabilize=None, encoder="libx264"):
     """Prepares a video clip stream, returning (meta, norm_video_path, approx_frames, frame_generator)."""
     path = clip_cfg["path"]
     meta = inspect_media(path, detect_focus=False)
@@ -734,6 +748,7 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
     color_adjust = clip_cfg.get("color_adjust", global_color_adjust)
     use_color_adjust = has_active_color_adjust(color_adjust)
     title_overlay = clip_cfg.get("title_overlay", None)
+    clip_stabilize = parse_stabilize_config(clip_cfg.get("stabilize", global_stabilize))
 
     # Video clip: normalize VFR/HDR/aspect into persistent NORM_CACHE_DIR so on-the-fly tweaks are instant
     start_sec = float(clip_cfg.get("start_sec", 0.0))
@@ -769,6 +784,7 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
         fit_mode=fit_mode,
         focus_xy=focus_xy,
         ffmpeg_crop_scale=ffmpeg_crop_scale,
+        stabilize=clip_stabilize,
     )
     normalize_video_clip(
         path,
@@ -783,6 +799,7 @@ def prepare_clip_stream(clip_cfg, target_w, target_h, target_fps, global_color_g
         focus_xy=focus_xy,
         encoder=encoder,
         crop_scale=ffmpeg_crop_scale,
+        stabilize=clip_stabilize,
     )
     cap_probe = cv2.VideoCapture(norm_path)
     src_v_frames = max(int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
@@ -1206,7 +1223,7 @@ def cmd_inspect_window(args):
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
-def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps):
+def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps, global_stabilize=None):
     """Lightweight pre-pass returning (meta, est_total_frames, norm_path_or_none) without rendering or FFmpeg normalization."""
     path = clip_cfg["path"]
     meta = inspect_media(path, detect_focus=False)
@@ -1222,6 +1239,7 @@ def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps):
     eased_zoom_cfg = clip_cfg.get("eased_zoom", None)
     fit_mode = clip_cfg.get("fit_mode", "smart_crop")
     focus_xy = clip_cfg.get("focus_xy", None)
+    clip_stabilize = parse_stabilize_config(clip_cfg.get("stabilize", global_stabilize))
     mtime = int(os.path.getmtime(path))
     native_fps = max(int(round(float(meta.get("fps") or target_fps))), int(target_fps))
     norm_fps = native_fps if speed_ramp_cfg else target_fps
@@ -1239,6 +1257,7 @@ def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps):
         fit_mode=fit_mode,
         focus_xy=focus_xy,
         ffmpeg_crop_scale=ffmpeg_crop_scale,
+        stabilize=clip_stabilize,
     )
     if os.path.exists(norm_path):
         cap_probe = cv2.VideoCapture(norm_path)
@@ -1317,6 +1336,7 @@ def cmd_render(args):
         encoder = resolve_video_encoder(requested_enc)
     global_color_grade = tl.get("color_grade", None)
     global_color_adjust = tl.get("color_adjust", None)
+    global_stabilize = tl.get("stabilize", None)
     enable_sfx = bool(tl.get("enable_transition_sfx", False))
     fade_in_tl_sec = max(0.0, float(tl.get("fade_in_sec", 0.0) or 0.0))
     fade_out_tl_sec = max(0.0, float(tl.get("fade_out_sec", 0.0) or 0.0))
@@ -1391,7 +1411,7 @@ def cmd_render(args):
         overlap_in = prev_overlap_frames
 
         if is_slice:
-            est_meta, est_frames, _ = _estimate_clip_info(clip_cfg, target_w, target_h, target_fps)
+            est_meta, est_frames, _ = _estimate_clip_info(clip_cfg, target_w, target_h, target_fps, global_stabilize=global_stabilize)
             est_start = max(0, cursor_frames - overlap_in)
             est_end = est_start + est_frames
             pad_f = 4
@@ -1407,10 +1427,11 @@ def cmd_render(args):
                 target_fps,
                 global_color_grade=global_color_grade,
                 global_color_adjust=global_color_adjust,
+                global_stabilize=global_stabilize,
                 encoder=encoder,
             )
         else:
-            meta, total_c_frames, norm_path = _estimate_clip_info(clip_cfg, target_w, target_h, target_fps)
+            meta, total_c_frames, norm_path = _estimate_clip_info(clip_cfg, target_w, target_h, target_fps, global_stabilize=global_stabilize)
             frame_gen = None
 
         # Clamp overlap_out so short clips never lose frames or collapse transitions
@@ -1963,6 +1984,114 @@ def cmd_validate(args):
     print(json.dumps(report, indent=2))
 
 
+def cmd_stabilize(args):
+    """One-shot Cinema L1 Optimal-Path optical stabilization for a single video clip.
+    Preserves original resolution/fps by default, keeps audio (-14 LUFS), and reports
+    before/after optical jitter reduction."""
+    in_path = os.path.abspath(args.input)
+    meta = inspect_media(in_path, detect_focus=False)
+    stem = os.path.splitext(os.path.basename(in_path))[0]
+    mode = str(args.mode or "cinema").strip().lower()
+    crop_scale = float(args.crop_scale) if args.crop_scale is not None else STABILIZE_MODES.get(mode, STABILIZE_MODES["cinema"])["crop_scale"]
+
+    out_path = args.output
+    if not out_path:
+        tag = f"{int(round(crop_scale * 100))}x"
+        out_path = os.path.join(DEFAULT_EXPORT_DIR, f"{stem}_stabilized_{mode}_{tag}.mp4")
+    out_path = os.path.abspath(out_path)
+
+    res_choice = str(args.resolution or "source").strip().lower()
+    fps_raw = str(args.fps or "source").strip().lower()
+    fps_val = "source" if fps_raw == "source" else int(round(float(fps_raw)))
+
+    tl_obj = {
+        "resolution": res_choice,
+        "fps": fps_val,
+        "export_quality": str(args.quality_profile or "master_max"),
+        "color_grade": "none",
+        "loudnorm": not bool(getattr(args, "no_loudnorm", False)),
+        "stabilize": {
+            "mode": mode,
+            "crop_scale": crop_scale,
+        },
+        "clips": [
+            {
+                "path": in_path,
+                "start_sec": float(getattr(args, "start_sec", 0.0) or 0.0),
+                "duration_sec": float(args.duration_sec) if getattr(args, "duration_sec", None) is not None else None,
+            }
+        ],
+    }
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump(tl_obj, tf, indent=2)
+        tmp_tl_path = tf.name
+
+    try:
+        # Measure raw optical shake before render (on same trimmed window)
+        raw_tr = extract_camera_motion(
+            in_path,
+            src_w=int(meta["width"]),
+            src_h=int(meta["height"]),
+            start_sec=tl_obj["clips"][0]["start_sec"],
+            duration_sec=tl_obj["clips"][0]["duration_sec"],
+            target_fps=None if fps_val == "source" else fps_val,
+            proxy_w=640,
+        )
+        raw_shake = compute_shake_metrics(raw_tr)
+
+        render_ns = argparse.Namespace(
+            timeline=tmp_tl_path,
+            output=out_path,
+            preview=bool(getattr(args, "preview", False)),
+            cover=False,
+            around=None,
+            window=2.5,
+            quality_profile=args.quality_profile,
+        )
+        cmd_render(render_ns)
+
+        # Measure stabilized output optical shake for objective verification
+        out_meta = inspect_media(out_path, detect_focus=False)
+        stab_tr = extract_camera_motion(
+            out_path,
+            src_w=int(out_meta["width"]),
+            src_h=int(out_meta["height"]),
+            proxy_w=640,
+        )
+        stab_shake = compute_shake_metrics(stab_tr)
+
+        def _red_pct(before, after):
+            if before <= 1e-6:
+                return 0.0
+            return round((1.0 - after / before) * 100.0, 1)
+
+        summary = {
+            "stabilization_summary": {
+                "input": in_path,
+                "output": out_path,
+                "mode": mode,
+                "crop_scale": round(crop_scale, 3),
+                "resolution": f"{out_meta['width']}x{out_meta['height']}",
+                "fps": out_meta["fps"],
+                "raw_shake": raw_shake,
+                "stabilized_shake": stab_shake,
+                "jitter_reduction_pct": {
+                    "x_accel": _red_pct(raw_shake["rms_acc_x_1080px"], stab_shake["rms_acc_x_1080px"]),
+                    "y_accel": _red_pct(raw_shake["rms_acc_y_1080px"], stab_shake["rms_acc_y_1080px"]),
+                    "roll_deg": _red_pct(raw_shake["rms_rot_acc_deg"], stab_shake["rms_rot_acc_deg"]),
+                },
+            }
+        }
+        print(json.dumps(summary, indent=2))
+    finally:
+        if os.path.exists(tmp_tl_path):
+            try:
+                os.remove(tmp_tl_path)
+            except OSError:
+                pass
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="video_studio_cli",
@@ -2056,6 +2185,26 @@ def build_parser():
     p_pa.add_argument("--render-slice", default=None, help="Optional output .mp4 path to immediately render a 2.5s preview slice around --at")
     p_pa.add_argument("--window", type=float, default=2.5, help="Slice window duration when --render-slice is used (default 2.5)")
     p_pa.set_defaults(func=cmd_patch_at)
+
+    # stabilize
+    p_st = sub.add_parser("stabilize", help="Cinema L1 Optimal-Path optical stabilization for a single video clip")
+    p_st.add_argument("--input", "-i", required=True, help="Input video file (.MP4/.MOV)")
+    p_st.add_argument("--output", "-o", default=None, help=f"Output .mp4 path (defaults to {DEFAULT_EXPORT_DIR}/<stem>_stabilized_<mode>_<crop>.mp4)")
+    p_st.add_argument("--mode", "-m", default="cinema", choices=sorted(STABILIZE_MODES.keys()), help="Stabilization profile: cinema (default fluid-head pan), gentle, strong, tripod (lock-down)")
+    p_st.add_argument("--crop-scale", type=float, default=None, help="Crop zoom budget (e.g. 1.10 for 10%% crop; defaults to mode preset)")
+    p_st.add_argument("--resolution", default="source", help="Output resolution preset ('source', '4k', '16:9', '9:16', etc.)")
+    p_st.add_argument("--fps", default="source", help="Output FPS ('source', '25', '50', '30')")
+    p_st.add_argument("--start-sec", type=float, default=0.0, help="Optional trim in-point (seconds)")
+    p_st.add_argument("--duration-sec", type=float, default=None, help="Optional trim duration (seconds)")
+    p_st.add_argument("--preview", action="store_true", help="Fast 50%% hardware preview render")
+    p_st.add_argument("--no-loudnorm", action="store_true", help="Skip -14 LUFS loudness normalization")
+    p_st.add_argument(
+        "--quality-profile",
+        default="master_max",
+        choices=list(EXPORT_QUALITY_PROFILES.keys()),
+        help="Export quality profile (default: master_max)",
+    )
+    p_st.set_defaults(func=cmd_stabilize)
 
     # clean-cache
     p_cc = sub.add_parser("clean-cache", help="Prune old or excess normalized video cache files in models/norm_clips")
