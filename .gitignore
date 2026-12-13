@@ -11,7 +11,8 @@ exports/
 models/
 projects/
 
-# Python caches
+# Local per-machine config & Python caches
+studio_config.json
 **/__pycache__/
 *.py[cod]
 *.egg-info/

@@ -2,12 +2,18 @@ import os
 import numpy as np
 import cv2
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from studio_platform import (
+    IS_WINDOWS,
+    MODEL_CACHE_DIR,
+    get_studio_font_candidates,
+    resolve_font_path,
+)
 
-# Enable OpenCV OpenCL (AMD Radeon 860M) transparent acceleration where supported
-if cv2.ocl.haveOpenCL():
+# Enable OpenCV OpenCL transparent acceleration on Windows (AMD Radeon 860M);
+# on macOS Apple Silicon, OpenCL is deprecated and CPU NEON SIMD is faster & cleaner.
+if IS_WINDOWS and cv2.ocl.haveOpenCL():
     cv2.ocl.setUseOpenCL(True)
 
-MODEL_CACHE_DIR = r"D:\VideoAIEditingLocal\models"
 os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
 
 COLOR_GRADE_PRESETS = [
@@ -409,19 +415,7 @@ def apply_color_grade(frame_bgr, grade_spec):
 # ==============================================================================
 
 def _load_studio_font(size_px, bold=True, family="sans"):
-    if family == "serif":
-        candidates = [
-            r"C:\Windows\Fonts\georgiab.ttf" if bold else r"C:\Windows\Fonts\georgia.ttf",
-            r"C:\Windows\Fonts\cambriab.ttf" if bold else r"C:\Windows\Fonts\cambria.ttc",
-            r"C:\Windows\Fonts\timesbd.ttf" if bold else r"C:\Windows\Fonts\times.ttf",
-            r"C:\Windows\Fonts\segoeuib.ttf",
-        ]
-    else:
-        candidates = [
-            r"C:\Windows\Fonts\segoeuib.ttf" if bold else r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\calibrib.ttf",
-        ]
+    candidates = get_studio_font_candidates(bold=bold, family=family)
     for c in candidates:
         if os.path.exists(c):
             try:
@@ -757,14 +751,8 @@ def expand_clip_subtitle_cues(clip_cfg, clip_timeline_start_sec, clip_effective_
 
 
 SUBTITLE_FONTS = {
-    "bahnschrift": r"C:\Windows\Fonts\bahnschrift.ttf",
-    "segoe": r"C:\Windows\Fonts\segoeui.ttf",
-    "segoe_bold": r"C:\Windows\Fonts\segoeuib.ttf",
-    "georgia": r"C:\Windows\Fonts\georgia.ttf",
-    "georgia_bold": r"C:\Windows\Fonts\georgiab.ttf",
-    "calibri": r"C:\Windows\Fonts\calibri.ttf",
-    "candara": r"C:\Windows\Fonts\Candara.ttf",
-    "arial": r"C:\Windows\Fonts\arial.ttf",
+    k: (resolve_font_path(k) or "")
+    for k in ("bahnschrift", "segoe", "segoe_bold", "georgia", "georgia_bold", "calibri", "candara", "arial")
 }
 
 
@@ -831,14 +819,16 @@ def build_subtitle_plate(
     font_size = max(int(round(base_px * scale_ref)), 18)
 
     font = None
-    if font_key and font_key in SUBTITLE_FONTS and os.path.exists(SUBTITLE_FONTS[font_key]):
+    resolved_fp = resolve_font_path(font_key) if font_key else None
+    if resolved_fp and os.path.exists(resolved_fp):
         try:
-            font = ImageFont.truetype(SUBTITLE_FONTS[font_key], font_size)
+            font = ImageFont.truetype(resolved_fp, font_size)
         except Exception:
             font = None
     if font is None and is_clean_min:
-        for fp in (r"C:\Windows\Fonts\bahnschrift.ttf", r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\calibri.ttf"):
-            if os.path.exists(fp):
+        for fk in ("bahnschrift", "segoe", "calibri", "arial"):
+            fp = resolve_font_path(fk)
+            if fp and os.path.exists(fp):
                 try:
                     font = ImageFont.truetype(fp, font_size)
                     break

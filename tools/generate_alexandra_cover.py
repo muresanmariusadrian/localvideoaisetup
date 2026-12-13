@@ -8,19 +8,25 @@ Pattern (matched to @alexandra.maria.muresan feed):
 import argparse
 import os
 import subprocess
-import imageio_ffmpeg
+import sys
 from PIL import Image, ImageDraw, ImageFont, ImageEnhance
+
+_SCRIPTS_DIR = os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".agents", "skills", "local-ai-video-studio", "scripts")
+)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from studio_platform import resolve_ffmpeg_exe, get_studio_font_candidates
 
 
 def _load_font(size_px, bold=False):
-    candidates = (
-        [r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arialbd.ttf"]
-        if bold
-        else [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\calibri.ttf", r"C:\Windows\Fonts\arial.ttf"]
-    )
-    for fp in candidates:
+    for fp in get_studio_font_candidates(bold=bold, family="sans"):
         if os.path.exists(fp):
-            return ImageFont.truetype(fp, size_px)
+            try:
+                return ImageFont.truetype(fp, size_px)
+            except Exception:
+                pass
     return ImageFont.load_default()
 
 
@@ -71,7 +77,7 @@ def generate_cover(
         if timestamp_sec is None:
             timestamp_sec = 0.0
         tmp_frame = output_path + ".raw_frame.jpg"
-        ff = imageio_ffmpeg.get_ffmpeg_exe()
+        ff = resolve_ffmpeg_exe()
         subprocess.run(
             [ff, "-y", "-ss", f"{float(timestamp_sec):.3f}", "-i", input_path, "-frames:v", "1", "-q:v", "1", tmp_frame],
             check=True,

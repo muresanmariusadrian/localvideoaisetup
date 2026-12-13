@@ -14,6 +14,17 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+from studio_platform import (
+    IS_WINDOWS,
+    IS_MACOS,
+    PLATFORM_NAME,
+    DEFAULT_EXPORT_DIR,
+    QC_SCRATCH_DIR,
+    PREFERRED_HW_ENCODER,
+    HW_ENCODER_LABEL,
+    get_platform_summary,
+    resolve_font_path,
+)
 from media_ingest import (
     RESOLUTION_PRESETS,
     get_ffmpeg_exe,
@@ -303,23 +314,28 @@ def resolve_fps(fps_spec, first_media_meta=None):
 def cmd_doctor(args):
     """Runs hardware & dependency diagnostics for the local video editing pipeline."""
     ffmpeg_exe = get_ffmpeg_exe()
-    amf_enc = resolve_video_encoder("h264_amf")
+    hw_enc = resolve_video_encoder(PREFERRED_HW_ENCODER)
     kb_wav = os.path.join(MODEL_CACHE_DIR, "sfx", "mechanical_keyboard_real.wav")
     presets = load_studio_presets()
 
     report = {
         "status": "ok",
+        "platform": get_platform_summary(),
         "python_executable": sys.executable,
         "python_version": sys.version.split()[0],
         "opencv_version": cv2.__version__,
         "opencl_gpu_enabled": bool(cv2.ocl.useOpenCL()),
         "ffmpeg_executable": ffmpeg_exe,
         "ffmpeg_exists": os.path.exists(ffmpeg_exe),
-        "amf_gpu_preview_ready": (amf_enc == "h264_amf"),
+        "hw_preview_encoder": hw_enc,
+        "hw_preview_ready": (hw_enc == PREFERRED_HW_ENCODER and PREFERRED_HW_ENCODER != "libx264"),
+        "amf_gpu_preview_ready": (hw_enc == "h264_amf"),
+        "videotoolbox_preview_ready": (hw_enc == "h264_videotoolbox"),
         "default_export_dir": DEFAULT_EXPORT_DIR,
         "default_export_dir_exists": os.path.isdir(DEFAULT_EXPORT_DIR),
         "presets_loaded": list(presets.keys()),
         "keyboard_sfx_ready": os.path.exists(kb_wav),
+        "fonts_resolved": {k: resolve_font_path(k) for k in ("segoe", "georgia", "bahnschrift", "arial")},
         "pro_transitions": PRO_TRANSITION_TYPES,
         "subtitle_styles": SUBTITLE_STYLES,
         "romanian_whisper_ready": True,
@@ -527,35 +543,36 @@ def cmd_transcribe(args):
 _PROBED_ENCODERS = {}
 
 
-def resolve_video_encoder(requested_encoder="h264_amf"):
-    """Probes whether the requested FFmpeg encoder (e.g. 'h264_amf') actually works on this machine
-    and falls back cleanly to 'libx264' if hardware encoding is unavailable."""
-    enc = str(requested_encoder or "h264_amf").strip()
+def resolve_video_encoder(requested_encoder=None):
+    """Probes whether the requested hardware FFmpeg encoder ('h264_amf' on Windows,
+    'h264_videotoolbox' on macOS) actually works on this machine and falls back cleanly
+    to 'libx264' if hardware encoding is unavailable."""
+    enc = str(requested_encoder or PREFERRED_HW_ENCODER).strip()
+    if enc == "auto_hw":
+        enc = PREFERRED_HW_ENCODER
     if enc in _PROBED_ENCODERS:
         return _PROBED_ENCODERS[enc]
-    if enc != "h264_amf":
+    if enc not in ("h264_amf", "h264_videotoolbox"):
         _PROBED_ENCODERS[enc] = enc
         return enc
 
     ffmpeg_exe = get_ffmpeg_exe()
     cmd = [
         ffmpeg_exe, "-y",
-        "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1",
+        "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1",
         "-frames:v", "1",
-        "-c:v", "h264_amf",
+        "-pix_fmt", "yuv420p",
+        "-c:v", enc,
         "-f", "null", "-",
     ]
     try:
         res = subprocess.run(cmd, capture_output=True, timeout=8)
-        resolved = "h264_amf" if res.returncode == 0 else "libx264"
+        resolved = enc if res.returncode == 0 else "libx264"
     except Exception:
         resolved = "libx264"
     _PROBED_ENCODERS[enc] = resolved
     return resolved
 
-
-DEFAULT_EXPORT_DIR = r"D:\SonyCamera\EditateVideo"
-QC_SCRATCH_DIR = r"D:\VideoAIEditingLocal\exports"
 
 EXPORT_QUALITY_PROFILES = {
     "master_max": {
@@ -648,6 +665,21 @@ class FFmpegFramePipe:
                 "-rc", "cqp",
                 "-qp_i", str(crf),
                 "-qp_p", str(crf),
+                "-pix_fmt", "yuv420p",
+                "-color_range", "tv",
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
+                "-colorspace", "bt709",
+                "-movflags", "+faststart",
+                output_path,
+            ]
+        elif self.encoder == "h264_videotoolbox":
+            vt_q = max(45, min(85, int(round(92 - float(crf) * 1.4))))
+            cmd += [
+                "-c:v", "h264_videotoolbox",
+                "-q:v", str(vt_q),
+                "-allow_sw", "1",
+                "-profile:v", "high",
                 "-pix_fmt", "yuv420p",
                 "-color_range", "tv",
                 "-color_primaries", "bt709",
@@ -1277,8 +1309,8 @@ def cmd_render(args):
     audio_bitrate = str(q_prof["audio_bitrate"])
     requested_enc = str(q_prof["encoder"])
     if is_preview or is_slice:
-        # Previews and quick slices always prefer ultra-fast hardware encoding
-        encoder = resolve_video_encoder("h264_amf")
+        # Previews and quick slices always prefer ultra-fast OS hardware encoding
+        encoder = resolve_video_encoder(PREFERRED_HW_ENCODER)
         crf = max(crf, 20)
         preset = "veryfast"
     else:
@@ -1730,7 +1762,11 @@ def cmd_render(args):
             "effective_render_fps": round(pipe.frame_count / max(t_render_wall, 1e-3), 1),
             "process_cpu_time_sec": round(t_render_cpu, 2),
             "avg_system_cpu_load_pct": avg_cpu_pct,
-            "video_encoder": f"{pipe.encoder} (AMD VCN 4.0 Hardware Media Engine)" if pipe.encoder == "h264_amf" else pipe.encoder,
+            "video_encoder": (
+            f"{pipe.encoder} ({HW_ENCODER_LABEL})"
+            if pipe.encoder in ("h264_amf", "h264_videotoolbox")
+            else pipe.encoder
+        ),
             "frame_compositor": "OpenCV SIMD cv2.blendLinear + OpenCL UMat",
         },
         "transitions_rendered": transition_log,
@@ -1935,7 +1971,7 @@ def build_parser():
     sub = p.add_subparsers(dest="command", required=True)
 
     # doctor
-    p_doc = sub.add_parser("doctor", help="Check local video studio dependencies, FFmpeg, AMF GPU preview, and presets")
+    p_doc = sub.add_parser("doctor", help="Check local video studio dependencies, FFmpeg, OS hardware preview, and presets")
     p_doc.add_argument("--output", "-o", help="Optional path to save doctor JSON report")
     p_doc.set_defaults(func=cmd_doctor)
 
@@ -1977,7 +2013,7 @@ def build_parser():
     # render
     p_ren = sub.add_parser("render", help="Render a full timeline JSON project (or fast slice via --around) with auto-validation")
     p_ren.add_argument("--timeline", "-t", required=True, help="Path to timeline JSON file")
-    p_ren.add_argument("--output", "-o", default=None, help="Output .mp4 path (defaults to D:\\SonyCamera\\EditateVideo\\<timeline_name>.mp4)")
+    p_ren.add_argument("--output", "-o", default=None, help=f"Output .mp4 path (defaults to {DEFAULT_EXPORT_DIR}/<timeline_name>.mp4)")
     p_ren.add_argument("--preview", action="store_true", help="Fast proxy preview render (50% resolution, max 30fps)")
     p_ren.add_argument("--cover", action="store_true", help="Also export an Instagram cover thumbnail (_cover.jpg)")
     p_ren.add_argument("--around", type=float, default=None, help="Fast slice render centered at timestamp in seconds (e.g. --around 8.0)")

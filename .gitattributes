@@ -1,0 +1,7 @@
+# Ensure shell scripts always checkout with LF on macOS/Linux
+*.sh text eol=lf
+studio text eol=lf
+
+# Windows batch & PowerShell scripts use CRLF
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

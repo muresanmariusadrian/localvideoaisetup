@@ -5,8 +5,8 @@ import subprocess
 import numpy as np
 
 from media_ingest import get_ffmpeg_exe, inspect_media
+from studio_platform import SFX_CACHE_DIR, WHISPER_CACHE_DIR
 
-SFX_CACHE_DIR = r"D:\VideoAIEditingLocal\models\sfx"
 os.makedirs(SFX_CACHE_DIR, exist_ok=True)
 
 SAMPLE_RATE = 48000
@@ -489,7 +489,7 @@ def build_timeline_master_audio(
     sfx_r = np.zeros(total_samples, dtype=np.float32)
     has_sfx = False
     if sfx_events:
-        real_kb_wav = r"D:\VideoAIEditingLocal\models\sfx\mechanical_keyboard_real.wav"
+        real_kb_wav = os.path.join(SFX_CACHE_DIR, "mechanical_keyboard_real.wav")
         for ev_idx, ev in enumerate(sfx_events):
             ev_type = str(ev.get("type", "mechanical_keyboard")).lower().strip()
             ev_start = max(0.0, float(ev.get("start_sec", 0.0)))
@@ -596,7 +596,6 @@ def build_timeline_master_audio(
 # ROMANIAN SPEECH-TO-TEXT (WHISPER) & SUBTITLE (.SRT / TIMELINE) ENGINE
 # ==============================================================================
 
-WHISPER_CACHE_DIR = r"D:\VideoAIEditingLocal\models\whisper"
 os.makedirs(WHISPER_CACHE_DIR, exist_ok=True)
 _WHISPER_MODELS = {}
 

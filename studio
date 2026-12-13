@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Unified cross-platform CLI wrapper for macOS / Linux (works identically with any LLM or terminal)
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLI="$REPO_ROOT/.agents/skills/local-ai-video-studio/scripts/video_studio_cli.py"
+
+if [[ -x "$REPO_ROOT/.venv/bin/python" ]]; then
+  PY="$REPO_ROOT/.venv/bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  PY="$(command -v python3)"
+else
+  echo "Error: Python 3 not found. Run ./tools/setup_mac.sh first." >&2
+  exit 1
+fi
+
+exec "$PY" "$CLI" "$@"

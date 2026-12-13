@@ -5,43 +5,42 @@ description: 100% local AI video editing studio for Sony a6700 (4K 25p/50p 4:2:2
 
 # Local AI Video Studio (`local-ai-video-studio`)
 
-Token-lean, laptop-first local video editing pipeline on **AMD Ryzen AI 7 350 + Radeon 860M + 32 GB RAM**.
+Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPhone 17** footage on **Windows (Lenovo Ryzen AI 7 / 32 GB / `h264_amf`)** and **macOS (MacBook Air M5 / 16 GB / `h264_videotoolbox`)**. OS, paths, fonts, and hardware preview encoders are auto-detected at startup via `studio_platform.py`.
 
 ## Fixed Paths & Defaults (No Discovery Needed)
-- **Python**: `C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe`
-- **CLI**: `D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py`
-- **Presets**: `D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\references\presets.json` (`alexandra_reel`, `sony_cinema_reel`, `sony_4k_master`)
-- **Camera Inputs**: `D:\SonyCamera\{DD_MM_YYYY}\Video\` (Sony a6700 `4K 25p/50p 4:2:2 10-bit S-Cinetone`)
-- **Final Export Folder (DEFAULT)**: `D:\SonyCamera\EditateVideo\<name>.mp4`
-- **Project JSONs**: `D:\VideoAIEditingLocal\projects\<name>.json`
-- **QC Scratch Folder**: `D:\VideoAIEditingLocal\exports\` (validation JSONs, contact sheets, `.ro.srt` sidecars, preview slices — keeps `EditateVideo\` clean)
+- **Unified CLI Wrapper**: `.\studio.cmd` (Windows) or `./studio` (macOS) — automatically invokes the right Python + `scripts/video_studio_cli.py`.
+- **Presets**: `.agents/skills/local-ai-video-studio/references/presets.json` (`alexandra_reel`, `sony_cinema_reel`, `sony_4k_master`)
+- **Camera Inputs**: `D:\SonyCamera\{DD_MM_YYYY}\Video\` (Windows) or `~/SonyCamera/{DD_MM_YYYY}/Video/` (macOS, or `studio_config.json`)
+- **Final Export Folder (DEFAULT)**: `<MediaRoot>/EditateVideo/<name>.mp4`
+- **Project JSONs**: `projects/<name>.json`
+- **QC Scratch Folder**: `exports/` (validation JSONs, contact sheets, `.ro.srt` sidecars, preview slices — keeps `EditateVideo/` clean)
 - **Default Quality (`master_max`)**: `libx264`, High Level `5.1`, `CRF 15`, `preset slow`, `maxrate 80M`, `yuv420p` Rec.709, `+faststart`, `AAC 320k` 48kHz `-14 LUFS`. Pass `--quality-profile instagram_max` for smaller IG-tuned exports (`CRF 17`, `medium`, `18M`, `AAC 192k`).
 
 ## Token-Lean 3-Step AI Workflow
 
-1. **Analyze Raw Sony Clip in One Call (Local CPU/FFmpeg/Whisper)**
-   ```powershell
-   $py = "C:\Users\mures\AppData\Local\Python\pythoncore-3.14-64\python.exe"
-   $cli = "D:\VideoAIEditingLocal\.agents\skills\local-ai-video-studio\scripts\video_studio_cli.py"
-   & $py $cli analyze --input "D:\SonyCamera\...\C0023.MP4" --output "D:\VideoAIEditingLocal\projects\c0023_analysis.json"
+1. **Analyze Raw Sony / iPhone Clip in One Call (Local CPU/FFmpeg/Whisper)**
+   ```bash
+   # Windows: .\studio.cmd   |   macOS: ./studio
+   ./studio analyze --input "<path_to_clip.mp4|mov>" --output "projects/c0023_analysis.json"
    ```
    - Runs `inspect` + FFmpeg `silencedetect` + Romanian Whisper auto-chunked to **1-line, max 4-word cues** in one command.
    - Prints a tiny summary (metadata, silence gaps, compact cues) to stdout — no bloated word-level token dumps. Use `--no-transcribe` for silent B-roll.
 
-2. **Write Minimal Preset-Based Timeline JSON** → `D:\VideoAIEditingLocal\projects\<name>.json` (see [references/timeline_schema.md](references/timeline_schema.md)):
+2. **Write Minimal Preset-Based Timeline JSON** → `projects/<name>.json` (see [references/timeline_schema.md](references/timeline_schema.md)):
    - Start with `"preset": "alexandra_reel"` or `"preset": "sony_cinema_reel"` (inherits resolution, 25fps, tone, subtitle style, and question styling).
    - Cut unwanted parts by splitting one source into `clips[]` (`start_sec` + `duration_sec`), alternating lossless 4K `crop_scale` (`1.0` Wide → `1.16` Centered → `1.28` Medium → `1.40` Close-Up) to avoid jump cuts.
    - Add on-screen interviewer questions with a single `"questions": [{"start_sec": ..., "end_sec": ..., "text": "..."}]` entry — Python automatically mutes the off-camera voice, adds real Cherry MX Blue keyboard SFX, and renders the Georgia `typewriter_drop` header.
    - Tune look via `color_adjust` (`temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity`, chroma-only `denoise <= 50`, luma-only `sharpen`, `dehaze`).
 
 3. **Render & Visual QC**
-   ```powershell
-   & $py $cli render --timeline "D:\VideoAIEditingLocal\projects\<name>.json"
+   ```bash
+   ./studio render --timeline "projects/<name>.json"
    ```
-   - Fast iteration: use `--preview` (50% res, AMD GPU `h264_amf`), `--around <sec> --window 2.5`, or `patch-at --at <sec>`.
-   - Confirm `validation.passed == true` and `black_frames_count == 0`, then inspect `D:\VideoAIEditingLocal\exports\<name>_validation_contact_sheet.jpg` with `read_file` before replying.
+   - Fast iteration: use `--preview` (50% res, OS hardware encoder: `h264_amf` on Windows / `h264_videotoolbox` on macOS), `--around <sec> --window 2.5`, or `patch-at --at <sec>`.
+   - Confirm `validation.passed == true` and `black_frames_count == 0`, then inspect `exports/<name>_validation_contact_sheet.jpg` with `read_file` before replying.
 
 ## Studio Style Rules
+- **Concise LLM Output**: Keep progress updates and final replies very short (2–4 brief bullets: action taken, export path, QC result). Never dump raw JSON or verbose logs.
 - **Curated Pro Cinema Transitions Only**: Default to **Hard Cuts** (omit `transition_to_next`, ~85% of cuts) between varied 4K focal lengths. Allowed transitions: `dip_to_black` (`0.32–0.65s`), `crossfade` (`0.50–0.80s`), `luma_fade`, `focus_rack` (`0.36–0.55s`), `zoom_in` (`0.40–0.55s`), `whip_pan_right`/`whip_pan_left` (`0.30s` for fast B-roll only). Never use synthetic transition SFX (`enable_transition_sfx: false`).
 - **Audio & Subtitles Policy**:
   - Never synthesize procedural music or transition SFX.
