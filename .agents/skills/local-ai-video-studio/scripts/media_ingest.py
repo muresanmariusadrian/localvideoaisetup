@@ -151,13 +151,21 @@ def normalize_video_clip(
     encoder="libx264",
     crop_scale=1.0,
     stabilize=None,
+    motion_blur=None,
 ):
     """Normalizes a video clip to constant-framerate (CFR) Rec.709 SDR video-only intermediate
-    at (target_w, target_h) and target_fps, honoring lossless 4K crop_scale, focus_xy, and
-    optional Cinema L1 Optimal-Path optical stabilization."""
+    at (target_w, target_h) and target_fps, honoring lossless 4K crop_scale, focus_xy,
+    optional Cinema L1 Optimal-Path optical stabilization, and optional optical-flow motion blur."""
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     if os.path.exists(output_path) and os.path.getsize(output_path) > 4096:
         return output_path
+
+    mb_cfg = None
+    if motion_blur:
+        from motion_blur import parse_motion_blur_config
+        mb_cfg = parse_motion_blur_config(motion_blur)
+
+    stage_out = (output_path + ".pre_mb.mp4") if mb_cfg else output_path
 
     meta = inspect_media(input_path, detect_focus=(focus_xy is None or focus_xy == "auto"))
 
@@ -167,7 +175,7 @@ def normalize_video_clip(
         if stab_cfg and fit_mode == "smart_crop":
             stabilize_and_normalize_clip(
                 input_path=input_path,
-                output_path=output_path,
+                output_path=stage_out,
                 meta=meta,
                 target_w=target_w,
                 target_h=target_h,
@@ -180,6 +188,24 @@ def normalize_video_clip(
                 crop_scale=crop_scale,
                 stabilize_cfg=stab_cfg,
             )
+            if mb_cfg:
+                from motion_blur import apply_motion_blur_to_video
+                try:
+                    apply_motion_blur_to_video(
+                        input_path=stage_out,
+                        output_path=output_path,
+                        motion_blur_cfg=mb_cfg,
+                        target_w=target_w,
+                        target_h=target_h,
+                        target_fps=target_fps,
+                        encoder=encoder,
+                    )
+                finally:
+                    if os.path.exists(stage_out):
+                        try:
+                            os.remove(stage_out)
+                        except OSError:
+                            pass
             return output_path
 
     ffmpeg_exe = get_ffmpeg_exe()
@@ -265,7 +291,7 @@ def normalize_video_clip(
                 "-pix_fmt", "yuv420p",
             ]
         # Video-only cache: audio is decoded losslessly directly from the original camera file during master mix
-        c += ["-an", output_path]
+        c += ["-an", stage_out]
         return c
 
     try:
@@ -275,4 +301,23 @@ def normalize_video_clip(
             subprocess.run(_build_cmd("libx264"), check=True, capture_output=True)
         else:
             raise
+
+    if mb_cfg:
+        from motion_blur import apply_motion_blur_to_video
+        try:
+            apply_motion_blur_to_video(
+                input_path=stage_out,
+                output_path=output_path,
+                motion_blur_cfg=mb_cfg,
+                target_w=target_w,
+                target_h=target_h,
+                target_fps=target_fps,
+                encoder=encoder,
+            )
+        finally:
+            if os.path.exists(stage_out):
+                try:
+                    os.remove(stage_out)
+                except OSError:
+                    pass
     return output_path

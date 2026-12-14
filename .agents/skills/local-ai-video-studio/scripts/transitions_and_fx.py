@@ -266,7 +266,7 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
 
     # 1b. Optional White Balance (Temperature: -100 cool/blue .. +100 warm/amber; Tint: -100 green .. +100 magenta)
     if abs(temperature) >= 0.5 or abs(tint) >= 0.5:
-        wb_key = ("wb", round(temperature, 1), round(tint, 1))
+        wb_key = ("wb3", round(temperature, 1), round(tint, 1))
         if wb_key not in _PRESET_LUT_CACHE:
             x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
             # Smooth midtone-weighted curve preserves pure blacks (0) and pure whites (255)
@@ -275,13 +275,12 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
             r_gamma = 1.0 - 0.18 * t_n - 0.08 * g_n
             g_gamma = 1.0 + 0.14 * g_n
             b_gamma = 1.0 + 0.22 * t_n - 0.08 * g_n
-            lut_r = np.clip(np.round(np.power(x, max(0.55, r_gamma)) * 255.0), 0, 255).astype(np.uint8)
-            lut_g = np.clip(np.round(np.power(x, max(0.55, g_gamma)) * 255.0), 0, 255).astype(np.uint8)
-            lut_b = np.clip(np.round(np.power(x, max(0.55, b_gamma)) * 255.0), 0, 255).astype(np.uint8)
-            _PRESET_LUT_CACHE[wb_key] = (lut_b, lut_g, lut_r)
-        lut_b, lut_g, lut_r = _PRESET_LUT_CACHE[wb_key]
-        b_ch, g_ch, r_ch = cv2.split(out)
-        out = cv2.merge([cv2.LUT(b_ch, lut_b), cv2.LUT(g_ch, lut_g), cv2.LUT(r_ch, lut_r)])
+            lut_bgr = np.empty((1, 256, 3), dtype=np.uint8)
+            lut_bgr[0, :, 0] = np.clip(np.round(np.power(x, max(0.55, b_gamma)) * 255.0), 0, 255).astype(np.uint8)
+            lut_bgr[0, :, 1] = np.clip(np.round(np.power(x, max(0.55, g_gamma)) * 255.0), 0, 255).astype(np.uint8)
+            lut_bgr[0, :, 2] = np.clip(np.round(np.power(x, max(0.55, r_gamma)) * 255.0), 0, 255).astype(np.uint8)
+            _PRESET_LUT_CACHE[wb_key] = lut_bgr
+        out = cv2.LUT(out, _PRESET_LUT_CACHE[wb_key])
 
     need_ycrcb = (
         abs(brightness) >= 0.5

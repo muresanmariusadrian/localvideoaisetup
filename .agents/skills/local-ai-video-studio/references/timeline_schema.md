@@ -15,6 +15,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 | `fade_in_sec` / `fade_out_sec` | float | `0.0` | Smooth S-curve cinema fade-in/out from/to black |
 | `loudnorm` | bool | `true` | Normalizes master stereo audio to `-14 LUFS` / `-1.5 dBTP` |
 | `stabilize` | bool/str/obj | `false` | Cinema L1 Optimal-Path optical stabilization (`true`/`"cinema"` = `1.10×`, `"gentle"` = `1.06×`, `"strong"` = `1.14×`, `"tripod"` = `1.12×` lock-down, or `{"mode":"cinema","crop_scale":1.10}`). Can also be set per clip. |
+| `motion_blur` | bool/str/obj | `false` | Optical-flow directional motion blur for high-shutter footage (e.g. 50fps @ 1/500s → natural 180° look): `"subtle"` (90°), `true`/`"cinema"` (180°), `"strong"` (270°), `"dreamy"` (360°), or `{"shutter_angle":180,"samples":9,"quality":"cinema","occlusion_guard":true}`. Can also be set per clip. |
 | `audio` | object | `null` | Optional music: `{"path": "...", "volume": 0.35, "duck_under_video_audio": true}` |
 | `questions` | array | `[]` | High-level on-screen questions — auto-generates Georgia `typewriter_drop` header + voice mute + Cherry MX Blue keyboard SFX: `[{"start_sec": 0.42, "end_sec": 2.95, "text": "Ce facem pentru imunitate?"}]` (optional: `mute_voice`, `sfx`, `y_pct`, `size`, `font`, `type_duration_sec`, `sfx_offset_sec`, `sfx_volume`) |
 | `subtitle_style` | string | `"clean_minimal"` | `"clean_minimal"` (no box, soft shadow), `"instagram_clean"`, `"reel_karaoke"`, `"cinema_yellow"` |
@@ -46,6 +47,8 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 | `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
 | `color_adjust` | object | *(inherits global)* | Optional per-clip tone override |
 | `stabilize` | bool/str/obj | *(inherits global)* | Optional per-clip Cinema L1 optical stabilization (`"cinema"`, `"gentle"`, `"strong"`, `"tripod"`, or `{"mode":"cinema","crop_scale":1.10}`) |
+| `motion_blur` | bool/str/obj | *(inherits global)* | Optional per-clip optical-flow motion blur (`"subtle"`, `"cinema"`, `"strong"`, `"dreamy"`, or `{"shutter_angle":180,"samples":9,"quality":"cinema","occlusion_guard":true}`) |
+| `layers` | array | `[]` | Multi-clone / masked video layers stacked on top of this base clip in lockstep. Each layer: `{"path":"...", "start_sec":0, "mask":"center_third" \| {"type":"vertical_strip"\|"horizontal_strip"\|"rect"\|"polygon"\|"ellipse", "x_range":[0.33,0.67], "feather_px":28}, "auto_align":true, "match_exposure":true, "mute":true}`. Presets: `"left_third"`, `"center_third"`, `"right_third"`, `"left_half"`, `"right_half"`, `"top_half"`, `"bottom_half"`. |
 
 ## Minimal Example (Preset + On-Screen Question + Multi-Focal Cuts)
 ```json

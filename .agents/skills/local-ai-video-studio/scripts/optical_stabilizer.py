@@ -420,7 +420,7 @@ def stabilize_and_normalize_clip(
                     flags=cv2.INTER_CUBIC,
                     borderMode=cv2.BORDER_REFLECT_101,
                 )
-                enc_proc.stdin.write(warped.tobytes())
+                enc_proc.stdin.write(memoryview(np.ascontiguousarray(warped)))
                 idx += 1
         except Exception:
             if dec_proc.poll() is None:

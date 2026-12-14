@@ -38,6 +38,8 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    ```
    - Fast iteration: use `--preview` (50% res, OS hardware encoder: `h264_amf` on Windows / `h264_videotoolbox` on macOS), `--around <sec> --window 2.5`, or `patch-at --at <sec>`.
    - One-shot optical stabilization (Cinema L1 Optimal-Path, zero black borders — best on **50fps/60fps** handheld clips; keep 25fps for tripod/static shots): `./studio stabilize --input "<clip.mp4>" --mode cinema --crop-scale 1.10` (or add `"stabilize": "cinema"` in timeline JSON).
+   - One-shot optical-flow cinema motion blur (restores 180° natural motion on high-shutter daylight footage like 50fps @ 1/500s): `./studio motion-blur --input "<clip.mp4>" --mode cinema --compare` (or add `"motion_blur": "cinema"` in timeline JSON).
+   - Multi-clone / tripod video masking (`clips[].layers[]`): stack 2–3 tripod takes with feathered masks (`"center_third"`, `"right_third"`, `vertical_strip`, `polygon`, `auto_align: true`, `match_exposure: true`) and inspect seams in 1 second via `./studio mask-preview --timeline "projects/<name>.json"`.
    - Confirm `validation.passed == true` and `black_frames_count == 0`, then inspect `exports/<name>_validation_contact_sheet.jpg` with `read_file` before replying.
 
 ## Studio Style Rules
