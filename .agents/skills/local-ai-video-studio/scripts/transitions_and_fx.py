@@ -1284,11 +1284,12 @@ def build_image_overlay_plate(w, h, image_path, y_pct=10.0, width_pct=82.0, corn
     card_h = max(int(round(src_im.height * (card_w / float(max(src_im.width, 1))))), 32)
     card_im = src_im.resize((card_w, card_h), Image.Resampling.LANCZOS)
 
-    # Rounded corner mask
-    mask = Image.new("L", (card_w, card_h), 0)
-    mdraw = ImageDraw.Draw(mask)
-    mdraw.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=cr, fill=255)
-    card_im.putalpha(mask)
+    # Rounded corner mask (when cr == 0, preserve source PNG RGBA transparency for shaped banners/stickers)
+    if cr > 0:
+        mask = Image.new("L", (card_w, card_h), 0)
+        mdraw = ImageDraw.Draw(mask)
+        mdraw.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=cr, fill=255)
+        card_im.putalpha(mask)
 
     # Full-frame RGBA canvas with soft drop shadow
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -1297,9 +1298,15 @@ def build_image_overlay_plate(w, h, image_path, y_pct=10.0, width_pct=82.0, corn
     y0 = max(16, min(h - card_h - 16, y0))
 
     shadow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    sdraw = ImageDraw.Draw(shadow_layer)
-    sdraw.rounded_rectangle([x0, y0 + 10, x0 + card_w - 1, y0 + card_h + 9], radius=cr, fill=(0, 0, 0, 155))
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=16))
+    if cr > 0:
+        sdraw = ImageDraw.Draw(shadow_layer)
+        sdraw.rounded_rectangle([x0, y0 + 10, x0 + card_w - 1, y0 + card_h + 9], radius=cr, fill=(0, 0, 0, 155))
+    else:
+        src_a = card_im.split()[3].point(lambda p: int(p * 0.55))
+        sh_patch = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+        sh_patch.paste((0, 0, 0, 255), (0, 0), src_a)
+        shadow_layer.alpha_composite(sh_patch, (x0, y0 + 8))
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
     canvas = Image.alpha_composite(canvas, shadow_layer)
     canvas.alpha_composite(card_im, (x0, y0))
 

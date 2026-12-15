@@ -220,7 +220,7 @@ def normalize_video_clip(
     if fit_mode == "blur_pad":
         vf_parts.append(
             f"split[bg][fg];"
-            f"[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},gblur=sigma=35,eq=brightness=-0.12[bg_out];"
+            f"[bg]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},gblur=sigma=55,eq=brightness=-0.14:contrast=1.18:saturation=1.22[bg_out];"
             f"[fg]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease[fg_out];"
             f"[bg_out][fg_out]overlay=(W-w)/2:(H-h)/2"
         )

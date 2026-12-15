@@ -73,6 +73,7 @@ from video_masking import (
     MASK_TYPES,
     CompiledLayerMask,
     parse_mask_config,
+    extract_ai_subject_matte_video,
 )
 from motion_blur import (
     MOTION_BLUR_MODES,
@@ -82,7 +83,9 @@ from motion_blur import (
 )
 
 NORM_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "norm_clips")
+MATTE_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "matte_cache")
 os.makedirs(NORM_CACHE_DIR, exist_ok=True)
+os.makedirs(MATTE_CACHE_DIR, exist_ok=True)
 PRESETS_JSON_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "references", "presets.json"))
 X264_PRESET_NAMES = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"}
 
@@ -896,12 +899,34 @@ def prepare_clip_stream(
             x_offset_pct=float(lyr.get("x_offset_pct", 0.0) or 0.0),
             y_offset_pct=float(lyr.get("y_offset_pct", 0.0) or 0.0),
         )
+        matte_path = lyr.get("matte_path")
+        if compiled_mask.is_dynamic and not (matte_path and os.path.exists(str(matte_path))):
+            mcfg = compiled_mask.cfg
+            matte_path = extract_ai_subject_matte_video(
+                lyr_norm_path,
+                MATTE_CACHE_DIR,
+                model_name=mcfg.get("model", "birefnet-general-lite"),
+                infer_width=int(mcfg.get("infer_width", 960)),
+                empty_diff_thresh=float(mcfg.get("empty_diff_thresh", 10.0)),
+                empty_min_area_pct=float(mcfg.get("empty_min_area_pct", 0.0025)),
+                progress_cb=lambda msg: print(f"  [matte] {msg}", file=sys.stderr, flush=True),
+            )
+        lyr_delay_sec = max(0.0, float(lyr.get("delay_sec", 0.0) or 0.0))
+        hold_last_mode = str(lyr.get("hold_last_mode", "freeze") or "freeze").strip().lower()
+        pp_tail_frames = max(4, int(round(float(lyr.get("ping_pong_tail_sec", 0.28) or 0.28) * norm_fps)))
+        pp_slow = max(1, int(lyr.get("ping_pong_slow", 2) or 2))
         prepared_layers.append({
             "norm_path": lyr_norm_path,
+            "matte_path": matte_path,
             "compiled_mask": compiled_mask,
             "auto_align": bool(lyr.get("auto_align", False)),
             "match_exposure": bool(lyr.get("match_exposure", False)),
+            "hold_first_frame": bool(lyr.get("hold_first_frame", True)),
             "hold_last_frame": bool(lyr.get("hold_last_frame", True)),
+            "hold_last_mode": hold_last_mode,
+            "pp_tail_frames": pp_tail_frames,
+            "pp_slow": pp_slow,
+            "delay_frames": int(round(lyr_delay_sec * norm_fps)),
         })
 
     ramp_mapping = build_speed_ramp_mapping(src_v_frames, norm_fps, target_fps, speed_ramp_cfg) if speed_ramp_cfg else None
@@ -931,29 +956,93 @@ def prepare_clip_stream(
     def _video_gen():
         cap = cv2.VideoCapture(norm_path)
         layer_caps = []
+        matte_caps = []
+        layer_first = []
+        matte_first = []
         layer_last = []
+        matte_last = []
+        layer_tail_buf = []
+        layer_pp_step = []
         for pl in prepared_layers:
-            layer_caps.append(cv2.VideoCapture(pl["norm_path"]))
+            lc = cv2.VideoCapture(pl["norm_path"])
+            mc = cv2.VideoCapture(pl["matte_path"]) if pl["matte_path"] else None
+            layer_caps.append(lc)
+            matte_caps.append(mc)
+            layer_first.append(None)
+            matte_first.append(None)
             layer_last.append(None)
+            matte_last.append(None)
+            layer_tail_buf.append([])
+            layer_pp_step.append(0)
         title_plate = build_title_overlay_plate(target_w, target_h, title_overlay) if title_overlay else None
 
-        def _composite_layers_step(base_frame):
+        def _composite_layers_step(base_frame, step_idx):
             if not prepared_layers:
                 return base_frame
             canvas = base_frame.copy()
             for l_i, pl in enumerate(prepared_layers):
-                ok_l, lf = layer_caps[l_i].read()
-                if ok_l and lf is not None:
-                    layer_last[l_i] = lf
-                elif pl["hold_last_frame"] and layer_last[l_i] is not None:
-                    lf = layer_last[l_i]
+                d_fr = pl["delay_frames"]
+                if step_idx < d_fr:
+                    if not pl["hold_first_frame"]:
+                        continue
+                    if layer_first[l_i] is None:
+                        ok0, lf0 = layer_caps[l_i].read()
+                        if ok0 and lf0 is not None:
+                            layer_first[l_i] = lf0
+                            layer_last[l_i] = lf0
+                        if matte_caps[l_i] is not None:
+                            okm0, mf0 = matte_caps[l_i].read()
+                            if okm0 and mf0 is not None:
+                                matte_first[l_i] = mf0
+                                matte_last[l_i] = mf0
+                    lf = layer_first[l_i]
+                    mf = matte_first[l_i]
+                    if lf is None:
+                        continue
+                elif step_idx == d_fr and layer_first[l_i] is not None:
+                    lf = layer_first[l_i]
+                    mf = matte_first[l_i]
                 else:
-                    continue
+                    ok_l, lf = layer_caps[l_i].read()
+                    if ok_l and lf is not None:
+                        layer_last[l_i] = lf
+                        if pl["hold_last_mode"] == "ping_pong":
+                            tbuf = layer_tail_buf[l_i]
+                            tbuf.append(lf)
+                            if len(tbuf) > pl["pp_tail_frames"]:
+                                tbuf.pop(0)
+                    elif pl["hold_last_frame"] and layer_last[l_i] is not None:
+                        if pl["hold_last_mode"] == "ping_pong" and len(layer_tail_buf[l_i]) >= 3:
+                            tbuf = layer_tail_buf[l_i]
+                            n_tb = len(tbuf)
+                            period = 2 * (n_tb - 1)
+                            # Start moving backward from the last frame so there is zero jump
+                            pos_f = (n_tb - 1) + (layer_pp_step[l_i] / float(pl["pp_slow"]))
+                            layer_pp_step[l_i] += 1
+                            p_mod = pos_f % period
+                            idx_f = p_mod if p_mod <= (n_tb - 1) else (period - p_mod)
+                            i0 = int(np.floor(idx_f))
+                            i1 = min(i0 + 1, n_tb - 1)
+                            frac = float(idx_f - i0)
+                            lf = cv2.addWeighted(tbuf[i0], 1.0 - frac, tbuf[i1], frac, 0.0) if frac > 0.02 else tbuf[i0]
+                        else:
+                            lf = layer_last[l_i]
+                    else:
+                        continue
+                    mf = None
+                    if matte_caps[l_i] is not None:
+                        ok_m, mf_read = matte_caps[l_i].read()
+                        if ok_m and mf_read is not None:
+                            matte_last[l_i] = mf_read
+                            mf = mf_read
+                        elif pl["hold_last_frame"] and matte_last[l_i] is not None:
+                            mf = matte_last[l_i]
                 pl["compiled_mask"].composite_onto(
                     canvas,
                     lf,
                     auto_align=pl["auto_align"],
                     match_exposure=pl["match_exposure"],
+                    matte_u8=mf,
                 )
             return canvas
 
@@ -965,7 +1054,7 @@ def prepare_clip_stream(
                     if not ok:
                         break
                     if prepared_layers:
-                        frame = _composite_layers_step(frame)
+                        frame = _composite_layers_step(frame, idx)
                     yield _post_process_frame(frame, idx, title_plate)
                     idx += 1
             else:
@@ -983,7 +1072,7 @@ def prepare_clip_stream(
                             eof = True
                             break
                         if prepared_layers:
-                            fr = _composite_layers_step(fr)
+                            fr = _composite_layers_step(fr, decoded_up_to + 1)
                         decoded_up_to += 1
                         buf[decoded_up_to] = fr
                     if f_i in buf:
@@ -1018,6 +1107,9 @@ def prepare_clip_stream(
             cap.release()
             for lc in layer_caps:
                 lc.release()
+            for mc in matte_caps:
+                if mc is not None:
+                    mc.release()
 
     return meta, norm_path, total_v_frames, _video_gen()
 
@@ -1619,6 +1711,11 @@ def cmd_render(args):
                 l_spd = float(lyr.get("speed", clip_speed))
                 if l_meta.get("has_audio") and (0.5 <= l_spd <= 2.0):
                     l_dur = lyr.get("duration_sec", clip_src_dur)
+                    l_delay = max(0.0, float(lyr.get("delay_sec", 0.0) or 0.0))
+                    l_tl_start = clip_start_sec + l_delay
+                    l_tl_dur = max(clip_dur_sec - l_delay, 0.05)
+                    if l_dur is not None:
+                        l_tl_dur = min(l_tl_dur, float(l_dur) / max(l_spd, 0.1))
                     clip_audio_segments.append({
                         "clip_index": f"{idx}_L{l_i + 1}",
                         "source_path": l_path,
@@ -1626,10 +1723,10 @@ def cmd_render(args):
                         "source_duration_sec": float(l_dur) if l_dur is not None else None,
                         "speed_factor": l_spd,
                         "norm_path": norm_path,
-                        "timeline_start_sec": clip_start_sec,
-                        "timeline_dur_sec": clip_dur_sec,
-                        "fade_in_sec": fade_in_sec,
-                        "fade_out_sec": fade_out_sec,
+                        "timeline_start_sec": l_tl_start,
+                        "timeline_dur_sec": l_tl_dur,
+                        "fade_in_sec": max(fade_in_sec, 0.06 if l_delay > 0 else 0.0),
+                        "fade_out_sec": max(fade_out_sec, 0.06),
                         "volume": float(lyr.get("volume", 0.8)),
                         "mute": False,
                     })

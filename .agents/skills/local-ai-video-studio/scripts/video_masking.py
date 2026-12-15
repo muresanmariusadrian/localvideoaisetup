@@ -39,6 +39,7 @@ MASK_TYPES = (
     "polygon",
     "ellipse",
     "full",
+    "ai_subject",
 )
 
 
@@ -73,6 +74,20 @@ def parse_mask_config(raw_cfg):
                 "opacity": 1.0,
                 "label": "full",
             }
+        if key in ("ai_subject", "rembg", "subject"):
+            return {
+                "type": "ai_subject",
+                "model": "birefnet-general-lite",
+                "infer_width": 960,
+                "feather_px": 2,
+                "feather_pct": 0.0,
+                "erode_px": 0,
+                "empty_diff_thresh": 10.0,
+                "empty_min_area_pct": 0.0025,
+                "invert": False,
+                "opacity": 1.0,
+                "label": "ai_subject",
+            }
         raise ValueError(
             f"Unknown mask preset '{raw_cfg}'. Valid presets: {sorted(MASK_PRESETS.keys())} "
             f"or a dict with 'type' in {MASK_TYPES}."
@@ -87,6 +102,8 @@ def parse_mask_config(raw_cfg):
         base = dict(MASK_PRESETS[preset_name.strip().lower()])
 
     m_type = str(raw_cfg.get("type", base.get("type", "rect"))).strip().lower()
+    if m_type in ("rembg", "subject"):
+        m_type = "ai_subject"
     if m_type in MASK_PRESETS:
         base = dict(MASK_PRESETS[m_type])
         m_type = base["type"]
@@ -138,6 +155,19 @@ def parse_mask_config(raw_cfg):
         cfg["center"] = [float(np.clip(center[0], 0.0, 1.0)), float(np.clip(center[1], 0.0, 1.0))]
         cfg["radii"] = [float(np.clip(radii[0], 0.01, 1.0)), float(np.clip(radii[1], 0.01, 1.0))]
         cfg["angle_deg"] = float(raw_cfg.get("angle_deg", 0.0))
+    elif m_type == "ai_subject":
+        cfg["model"] = str(raw_cfg.get("model", "birefnet-general-lite"))
+        cfg["infer_width"] = int(raw_cfg.get("infer_width", 960))
+        cfg["feather_px"] = int(raw_cfg.get("feather_px", 2))
+        cfg["erode_px"] = int(raw_cfg.get("erode_px", 0))
+        cfg["empty_diff_thresh"] = float(raw_cfg.get("empty_diff_thresh", 10.0))
+        cfg["empty_min_area_pct"] = float(raw_cfg.get("empty_min_area_pct", 0.0025))
+        cfg["shadow_opacity"] = float(np.clip(float(raw_cfg.get("shadow_opacity", 0.0) or 0.0), 0.0, 0.85))
+        sh_off = raw_cfg.get("shadow_offset_px", [22, 8])
+        cfg["shadow_offset_px"] = [int(sh_off[0]), int(sh_off[1])] if isinstance(sh_off, (list, tuple)) and len(sh_off) == 2 else [22, 8]
+        cfg["shadow_blur_px"] = int(raw_cfg.get("shadow_blur_px", 34) or 34)
+        cfg["bg_blur_px"] = float(raw_cfg.get("bg_blur_px", 0.0) or 0.0)
+        cfg["fg_gain"] = float(raw_cfg.get("fg_gain", 1.0) or 1.0)
 
     return cfg
 
@@ -331,23 +361,31 @@ class CompiledLayerMask:
         self.flip_x = bool(flip_x)
         self.x_offset_px = int(round(float(x_offset_pct or 0.0) * self.width))
         self.y_offset_px = int(round(float(y_offset_pct or 0.0) * self.height))
+        self.is_dynamic = (self.cfg["type"] == "ai_subject")
 
-        alpha_full = build_alpha_mask(self.width, self.height, self.cfg)
-        self._alpha_full_u8 = np.clip(np.round(alpha_full * 255.0), 0, 255).astype(np.uint8)
-
-        ys, xs = np.where(alpha_full > 0.002)
-        if len(xs) == 0:
-            self.empty = True
-            self.roi = (0, 0, 0, 0)
+        if self.is_dynamic:
+            self._alpha_full_u8 = np.zeros((self.height, self.width), dtype=np.uint8)
+            self.empty = False
+            self.roi = (0, 0, self.width, self.height)
             self.w1 = None
             self.w2 = None
         else:
-            self.empty = False
-            x0, x1 = int(xs.min()), int(xs.max()) + 1
-            y0, y1 = int(ys.min()), int(ys.max()) + 1
-            self.roi = (x0, y0, x1, y1)
-            self.w1 = np.ascontiguousarray(alpha_full[y0:y1, x0:x1], dtype=np.float32)
-            self.w2 = np.ascontiguousarray(np.float32(1.0) - self.w1, dtype=np.float32)
+            alpha_full = build_alpha_mask(self.width, self.height, self.cfg)
+            self._alpha_full_u8 = np.clip(np.round(alpha_full * 255.0), 0, 255).astype(np.uint8)
+
+            ys, xs = np.where(alpha_full > 0.002)
+            if len(xs) == 0:
+                self.empty = True
+                self.roi = (0, 0, 0, 0)
+                self.w1 = None
+                self.w2 = None
+            else:
+                self.empty = False
+                x0, x1 = int(xs.min()), int(xs.max()) + 1
+                y0, y1 = int(ys.min()), int(ys.max()) + 1
+                self.roi = (x0, y0, x1, y1)
+                self.w1 = np.ascontiguousarray(alpha_full[y0:y1, x0:x1], dtype=np.float32)
+                self.w2 = np.ascontiguousarray(np.float32(1.0) - self.w1, dtype=np.float32)
 
         self.align_matrix = None
         self.exposure_lut = None
@@ -383,12 +421,108 @@ class CompiledLayerMask:
             alpha_f32 = self._alpha_full_u8.astype(np.float32) * np.float32(1.0 / 255.0)
             self.exposure_lut = estimate_seam_exposure_lut(base_bgr, pre, alpha_f32)
 
-    def composite_onto(self, canvas_bgr, layer_bgr, auto_align=False, match_exposure=False):
-        """Composites `layer_bgr` onto `canvas_bgr` in-place within the active ROI and returns `canvas_bgr`."""
+    def prepare_mask_frame(self, matte_u8):
+        """Applies the same resize, flip, shift, and tripod alignment to a per-frame grayscale matte."""
+        m = matte_u8
+        if m.ndim == 3:
+            m = cv2.cvtColor(m, cv2.COLOR_BGR2GRAY)
+        if m.shape[1] != self.width or m.shape[0] != self.height:
+            m = cv2.resize(m, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+        if self.flip_x:
+            m = cv2.flip(m, 1)
+        if self.x_offset_px != 0 or self.y_offset_px != 0:
+            M_shift = np.array([[1.0, 0.0, float(self.x_offset_px)], [0.0, 1.0, float(self.y_offset_px)]], dtype=np.float32)
+            m = cv2.warpAffine(m, M_shift, (self.width, self.height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        if self.align_matrix is not None:
+            m = cv2.warpAffine(m, self.align_matrix, (self.width, self.height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        if self.cfg.get("invert", False):
+            m = cv2.bitwise_not(m)
+        return m
+
+    def composite_onto(self, canvas_bgr, layer_bgr, auto_align=False, match_exposure=False, matte_u8=None):
+        """Composites `layer_bgr` onto `canvas_bgr` in-place within the active ROI and returns `canvas_bgr`.
+        For `ai_subject` dynamic masks, pass per-frame grayscale `matte_u8`."""
         if self.empty:
             return canvas_bgr
         if not self._calibrated and (auto_align or match_exposure):
             self.calibrate_once(canvas_bgr, layer_bgr, auto_align=auto_align, match_exposure=match_exposure)
+
+        if self.is_dynamic:
+            if matte_u8 is None:
+                return canvas_bgr
+            if int(matte_u8.max()) < 4:
+                return canvas_bgr
+            m = self.prepare_mask_frame(matte_u8)
+            erode_px = int(self.cfg.get("erode_px", 0) or 0)
+            if erode_px > 0:
+                k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_px * 2 + 1, erode_px * 2 + 1))
+                m = cv2.erode(m, k)
+            ys, xs = np.where(m > 3)
+            if len(xs) == 0:
+                return canvas_bgr
+
+            # Optional subtle shallow-DOF rack-focus on background plane proportional to foreground presence
+            bg_blur_px = float(self.cfg.get("bg_blur_px", 0.0) or 0.0)
+            if bg_blur_px >= 0.4:
+                fg_cov = float(len(xs)) / float(max(self.width * self.height, 1))
+                # Ramp smoothly from 0% to 100% blur as foreground subject enters frame (saturates at ~6% area)
+                ramp = float(np.clip(fg_cov / 0.06, 0.0, 1.0))
+                sig_bg = bg_blur_px * ramp
+                if sig_bg >= 0.35:
+                    canvas_bgr[:] = cv2.GaussianBlur(canvas_bgr, (0, 0), sigmaX=sig_bg, sigmaY=sig_bg)
+
+            # Optional soft directional drop shadow cast by foreground subject onto background plane
+            shadow_op = float(self.cfg.get("shadow_opacity", 0.0) or 0.0)
+            if shadow_op > 0.01:
+                dx_s, dy_s = self.cfg.get("shadow_offset_px", [22, 8])
+                sh_blur = max(4, int(self.cfg.get("shadow_blur_px", 34) or 34))
+                M_sh = np.array([[1.0, 0.0, float(dx_s)], [0.0, 1.0, float(dy_s)]], dtype=np.float32)
+                sh_m = cv2.warpAffine(m, M_sh, (self.width, self.height), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+                sh_pad = sh_blur * 2 + max(abs(dx_s), abs(dy_s)) + 8
+                sx0 = max(0, int(xs.min()) - sh_pad)
+                sx1 = min(self.width, int(xs.max()) + 1 + sh_pad)
+                sy0 = max(0, int(ys.min()) - sh_pad)
+                sy1 = min(self.height, int(ys.max()) + 1 + sh_pad)
+                sh_f = sh_m[sy0:sy1, sx0:sx1].astype(np.float32) * np.float32(1.0 / 255.0)
+                sh_f = cv2.GaussianBlur(sh_f, (0, 0), sigmaX=sh_blur * 0.5, sigmaY=sh_blur * 0.5)
+                dark_mult = np.clip(1.0 - sh_f * np.float32(shadow_op), 0.15, 1.0)[:, :, None]
+                canvas_bgr[sy0:sy1, sx0:sx1] = np.clip(
+                    canvas_bgr[sy0:sy1, sx0:sx1].astype(np.float32) * dark_mult, 0, 255
+                ).astype(np.uint8)
+
+            feather_px = int(self.cfg.get("feather_px", 2) or 0)
+            pad = max(feather_px * 2, 4)
+            x0 = max(0, int(xs.min()) - pad)
+            x1 = min(self.width, int(xs.max()) + 1 + pad)
+            y0 = max(0, int(ys.min()) - pad)
+            y1 = min(self.height, int(ys.max()) + 1 + pad)
+
+            pre = self.prepare_layer_frame(layer_bgr)
+            # Compensate for MPEG-4 TV-range (16..235) matte caching and solidify interior core
+            # so dark foreground clothing (e.g. black pants) is 100.0% opaque with zero bleed-through.
+            w1 = (m[y0:y1, x0:x1].astype(np.float32) - np.float32(16.0)) * np.float32(1.0 / 214.0)
+            w1 = np.clip(w1, 0.0, 1.0)
+            # Snap solid interior (>= 0.85) to 1.000 while preserving smooth anti-aliased edge
+            w1 = np.where(w1 >= 0.85, np.float32(1.0), w1)
+            if feather_px >= 1:
+                w1 = cv2.GaussianBlur(w1, (0, 0), sigmaX=max(0.6, feather_px * 0.55), sigmaY=max(0.6, feather_px * 0.55))
+                # Re-pin deep core after feather so interior stays 100.0% opaque
+                w1 = np.where(w1 >= 0.96, np.float32(1.0), w1)
+            opacity = float(self.cfg.get("opacity", 1.0))
+            if opacity < 0.999:
+                w1 *= np.float32(opacity)
+            w1 = np.ascontiguousarray(np.clip(w1, 0.0, 1.0), dtype=np.float32)
+            w2 = np.ascontiguousarray(np.float32(1.0) - w1, dtype=np.float32)
+
+            fg_roi = pre[y0:y1, x0:x1]
+            if self.exposure_lut is not None:
+                fg_roi = cv2.LUT(fg_roi, self.exposure_lut)
+            fg_gain = float(self.cfg.get("fg_gain", 1.0) or 1.0)
+            if abs(fg_gain - 1.0) > 0.005:
+                fg_roi = np.clip(fg_roi.astype(np.float32) * np.float32(fg_gain), 0, 255).astype(np.uint8)
+            bg_roi = canvas_bgr[y0:y1, x0:x1]
+            canvas_bgr[y0:y1, x0:x1] = cv2.blendLinear(fg_roi, bg_roi, w1, w2)
+            return canvas_bgr
 
         pre = self.prepare_layer_frame(layer_bgr)
         x0, y0, x1, y1 = self.roi
@@ -421,6 +555,183 @@ class CompiledLayerMask:
         cv2.rectangle(out, (lx - 6, ly - 22), (lx + min(len(label) * 11 + 14, 340), ly + 8), (18, 18, 18), -1)
         cv2.putText(out, label, (lx, ly), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color_bgr, 2, cv2.LINE_AA)
         return out
+
+
+def extract_ai_subject_matte_video(
+    src_video_path,
+    cache_dir,
+    model_name="birefnet-general-lite",
+    infer_width=960,
+    empty_diff_thresh=10.0,
+    empty_min_area_pct=0.0025,
+    progress_cb=None,
+):
+    """Pre-extracts and caches a per-frame grayscale AI foreground matte video (using `rembg`).
+
+    - Automatically skips empty frames matching frame 0 (tripod empty-plate optimization) so AI
+      inference runs ONLY on frames where the foreground subject is actually present.
+    - Caches the resulting grayscale `.mp4` in `cache_dir` so re-renders (color, text, timing)
+      are instantaneous.
+    """
+    os.makedirs(cache_dir, exist_ok=True)
+    st = os.stat(src_video_path)
+    key_payload = json.dumps({
+        "src": os.path.abspath(src_video_path),
+        "mtime": int(st.st_mtime),
+        "size": int(st.st_size),
+        "model": str(model_name),
+        "infer_width": int(infer_width),
+        "empty_diff_thresh": round(float(empty_diff_thresh), 3),
+        "empty_min_area_pct": round(float(empty_min_area_pct), 5),
+        "v": 3,
+    }, sort_keys=True)
+    tag = hashlib.md5(key_payload.encode("utf-8")).hexdigest()[:14]
+    matte_path = os.path.join(cache_dir, f"matte_{model_name}_{tag}.mp4")
+
+    cap_in = cv2.VideoCapture(src_video_path)
+    if not cap_in.isOpened():
+        raise RuntimeError(f"Cannot open video for AI matting: {src_video_path}")
+    fps = cap_in.get(cv2.CAP_PROP_FPS) or 25.0
+    w = int(cap_in.get(cv2.CAP_PROP_FRAME_WIDTH))
+    h = int(cap_in.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = max(int(cap_in.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
+
+    if os.path.exists(matte_path) and os.path.getsize(matte_path) > 1024:
+        cap_chk = cv2.VideoCapture(matte_path)
+        n_chk = int(cap_chk.get(cv2.CAP_PROP_FRAME_COUNT))
+        cap_chk.release()
+        if abs(n_chk - total_frames) <= 2:
+            cap_in.release()
+            return matte_path
+
+    # Read frames at inference resolution (memory-light, ~1.5 MB/frame at 960x540)
+    iw = min(int(infer_width), w)
+    ih = max(2, int(round(h * iw / float(w))) // 2 * 2)
+
+    frames_small = []
+    while True:
+        ok, frm = cap_in.read()
+        if not ok:
+            break
+        if frm.shape[1] != iw or frm.shape[0] != ih:
+            frm = cv2.resize(frm, (iw, ih), interpolation=cv2.INTER_AREA)
+        frames_small.append(frm)
+    cap_in.release()
+
+    n_frames = len(frames_small)
+    if n_frames == 0:
+        raise RuntimeError(f"No frames decoded from {src_video_path}")
+
+    # Identify active (non-empty) frames using fast empty-plate diff vs frame 0
+    active_flags = [True] * n_frames
+    motion_xbands = [None] * n_frames
+    changed_ratios = [1.0] * n_frames
+    bg_lab = None
+    if empty_diff_thresh > 0 and n_frames >= 3:
+        ref_g = cv2.GaussianBlur(cv2.cvtColor(frames_small[0], cv2.COLOR_BGR2GRAY), (9, 9), 0)
+        bg_lab = cv2.cvtColor(frames_small[0], cv2.COLOR_BGR2LAB).astype(np.float32)
+        min_px = int(round(iw * ih * float(empty_min_area_pct)))
+        x_margin = max(int(round(iw * 0.16)), 96)
+        for i, fr in enumerate(frames_small):
+            cur_g = cv2.GaussianBlur(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (9, 9), 0)
+            diff = cv2.absdiff(cur_g, ref_g)
+            mask_chg = diff > empty_diff_thresh
+            changed = int(np.sum(mask_chg))
+            changed_ratios[i] = float(changed) / float(max(iw * ih, 1))
+            active_flags[i] = (changed >= min_px)
+            if active_flags[i]:
+                xs = np.where(np.any(mask_chg, axis=0))[0]
+                if len(xs) > 0:
+                    x0 = max(0, int(xs.min()) - x_margin)
+                    x1 = min(iw, int(xs.max()) + 1 + x_margin)
+                    motion_xbands[i] = (x0, x1)
+        # Dilate active window by 2 frames on each side so entries/exits are never clipped
+        dilated = list(active_flags)
+        for i in range(n_frames):
+            if active_flags[i]:
+                for j in range(max(0, i - 2), min(n_frames, i + 3)):
+                    dilated[j] = True
+                    if motion_xbands[j] is None and motion_xbands[i] is not None:
+                        motion_xbands[j] = motion_xbands[i]
+        active_flags = dilated
+
+    active_indices = [i for i, fl in enumerate(active_flags) if fl]
+    n_active = len(active_indices)
+    if progress_cb:
+        progress_cb(f"AI matting ({model_name}): {n_active}/{n_frames} active frames...")
+
+    mattes = [np.zeros((ih, iw), dtype=np.uint8) for _ in range(n_frames)]
+    if n_active > 0:
+        try:
+            from rembg import remove, new_session
+        except ImportError as exc:
+            raise RuntimeError(
+                "AI subject matting requires 'rembg' (`pip install rembg onnxruntime`)."
+            ) from exc
+
+        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+        sess = new_session(model_name)
+        for k, idx in enumerate(active_indices):
+            # On edge entry/exit frames (<4.5% frame changed), use Lab empty-plate difference
+            # so single-image salience models never hallucinate the static sofa/background.
+            if bg_lab is not None and changed_ratios[idx] < 0.045:
+                flab = cv2.cvtColor(frames_small[idx], cv2.COLOR_BGR2LAB).astype(np.float32)
+                d = np.sqrt(
+                    (flab[:, :, 0] - bg_lab[:, :, 0]) ** 2
+                    + 2.0 * (flab[:, :, 1] - bg_lab[:, :, 1]) ** 2
+                    + 2.0 * (flab[:, :, 2] - bg_lab[:, :, 2]) ** 2
+                )
+                d = cv2.GaussianBlur(d, (5, 5), 0)
+                m_u8 = (np.clip((d - 11.0) / 11.0, 0.0, 1.0) * 255.0).astype(np.uint8)
+                _, bw = cv2.threshold(m_u8, 100, 255, cv2.THRESH_BINARY)
+                bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, k_open)
+                bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, k_close)
+                num, labels, stats, _ = cv2.connectedComponentsWithStats(bw, connectivity=8)
+                clean = np.zeros_like(bw)
+                for c in range(1, num):
+                    area = stats[c, cv2.CC_STAT_AREA]
+                    x_c, w_c = stats[c, cv2.CC_STAT_LEFT], stats[c, cv2.CC_STAT_WIDTH]
+                    touches_lr = (x_c <= 6) or (x_c + w_c >= iw - 6)
+                    if area >= 220 and (touches_lr or area >= 1500):
+                        clean[labels == c] = 255
+                # If touching left edge (exit), fill dark pants directly under detected upper torso
+                ys_l, xs_l = np.where(clean[:int(ih * 0.55), :int(iw * 0.25)] > 128)
+                if len(xs_l) > 0:
+                    x_back = int(np.percentile(xs_l, 95))
+                    clean[int(ih * 0.48):, :max(1, x_back - 3)] = 255
+                mattes[idx] = cv2.GaussianBlur(clean, (5, 5), 0)
+                continue
+
+            rgb = cv2.cvtColor(frames_small[idx], cv2.COLOR_BGR2RGB)
+            m_u8 = remove(rgb, session=sess, only_mask=True)
+            if m_u8.ndim == 3:
+                m_u8 = m_u8[:, :, 0]
+            if m_u8.shape[1] != iw or m_u8.shape[0] != ih:
+                m_u8 = cv2.resize(m_u8, (iw, ih), interpolation=cv2.INTER_LINEAR)
+            # Suppress static-background hallucinations (e.g. empty sofa when only a hand enters)
+            xb = motion_xbands[idx]
+            if xb is not None:
+                m_u8 = m_u8.copy()
+                x0, x1 = xb
+                if x0 > 0:
+                    m_u8[:, :x0] = 0
+                if x1 < iw:
+                    m_u8[:, x1:] = 0
+            mattes[idx] = m_u8
+            if progress_cb and ((k + 1) % 10 == 0 or (k + 1) == n_active):
+                progress_cb(f"AI matting ({model_name}): {k + 1}/{n_active} frames")
+
+    tmp_matte = matte_path + ".tmp.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(tmp_matte, fourcc, float(fps), (iw, ih), True)
+    if not writer.isOpened():
+        raise RuntimeError(f"Failed to open VideoWriter for matte cache: {tmp_matte}")
+    for m_u8 in mattes:
+        writer.write(cv2.cvtColor(m_u8, cv2.COLOR_GRAY2BGR))
+    writer.release()
+    os.replace(tmp_matte, matte_path)
+    return matte_path
 
 
 def layers_cache_tag(layers_cfg):

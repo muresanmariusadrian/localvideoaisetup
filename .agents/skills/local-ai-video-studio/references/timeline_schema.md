@@ -48,7 +48,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 | `color_adjust` | object | *(inherits global)* | Optional per-clip tone override |
 | `stabilize` | bool/str/obj | *(inherits global)* | Optional per-clip Cinema L1 optical stabilization (`"cinema"`, `"gentle"`, `"strong"`, `"tripod"`, or `{"mode":"cinema","crop_scale":1.10}`) |
 | `motion_blur` | bool/str/obj | *(inherits global)* | Optional per-clip optical-flow motion blur (`"subtle"`, `"cinema"`, `"strong"`, `"dreamy"`, or `{"shutter_angle":180,"samples":9,"quality":"cinema","occlusion_guard":true}`) |
-| `layers` | array | `[]` | Multi-clone / masked video layers stacked on top of this base clip in lockstep. Each layer: `{"path":"...", "start_sec":0, "mask":"center_third" \| {"type":"vertical_strip"\|"horizontal_strip"\|"rect"\|"polygon"\|"ellipse", "x_range":[0.33,0.67], "feather_px":28}, "auto_align":true, "match_exposure":true, "mute":true}`. Presets: `"left_third"`, `"center_third"`, `"right_third"`, `"left_half"`, `"right_half"`, `"top_half"`, `"bottom_half"`. |
+| `layers` | array | `[]` | Multi-clone / masked video layers stacked on top of this base clip in lockstep. Each layer: `{"path":"...", "start_sec":0, "delay_sec":0.0, "hold_first_frame":true, "hold_last_frame":true, "mask":"center_third" \| {"type":"vertical_strip"\|"horizontal_strip"\|"rect"\|"polygon"\|"ellipse"\|"ai_subject", "x_range":[0.33,0.67], "feather_px":28}, "auto_align":true, "match_exposure":true, "mute":true}`. Presets: `"left_third"`, `"center_third"`, `"right_third"`, `"left_half"`, `"right_half"`, `"top_half"`, `"bottom_half"`, `"ai_subject"` (cached BiRefNet foreground matting). |
 
 ## Minimal Example (Preset + On-Screen Question + Multi-Focal Cuts)
 ```json
