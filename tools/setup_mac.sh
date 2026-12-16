@@ -50,7 +50,7 @@ fi
 chmod +x "$REPO_ROOT/studio" "$REPO_ROOT/tools/setup_mac.sh"
 
 MEDIA_ROOT="${VIDEO_STUDIO_MEDIA_ROOT:-$HOME/SonyCamera}"
-mkdir -p "$MEDIA_ROOT/EditateVideo" "$REPO_ROOT/projects" "$REPO_ROOT/exports" "$REPO_ROOT/models/sfx" "$REPO_ROOT/models/fonts"
+mkdir -p "$MEDIA_ROOT/EditateVideo" "$REPO_ROOT/projects" "$REPO_ROOT/exports" "$REPO_ROOT/models/sfx" "$REPO_ROOT/models/fonts" "$REPO_ROOT/models/matte_cache"
 
 if [[ ! -f "$REPO_ROOT/studio_config.json" ]]; then
   cat > "$REPO_ROOT/studio_config.json" <<EOF

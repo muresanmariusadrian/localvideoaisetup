@@ -347,6 +347,12 @@ def cmd_doctor(args):
     kb_wav = os.path.join(MODEL_CACHE_DIR, "sfx", "mechanical_keyboard_real.wav")
     presets = load_studio_presets()
 
+    try:
+        import rembg as _rembg_chk  # noqa: F401
+        has_rembg = True
+    except Exception:
+        has_rembg = False
+
     report = {
         "status": "ok",
         "platform": get_platform_summary(),
@@ -371,6 +377,7 @@ def cmd_doctor(args):
         "optical_stabilizer_solver": "scipy_highs_l1" if HAS_SCIPY_LP else "gaussian_fallback",
         "stabilize_modes": sorted(STABILIZE_MODES.keys()),
         "video_masking_ready": True,
+        "ai_subject_matting_ready": has_rembg,
         "mask_presets": sorted(MASK_PRESETS.keys()),
         "mask_types": list(MASK_TYPES),
         "motion_blur_ready": True,
@@ -900,6 +907,8 @@ def prepare_clip_stream(
             y_offset_pct=float(lyr.get("y_offset_pct", 0.0) or 0.0),
         )
         matte_path = lyr.get("matte_path")
+        if matte_path and not os.path.isabs(str(matte_path)):
+            matte_path = os.path.abspath(str(matte_path))
         if compiled_mask.is_dynamic and not (matte_path and os.path.exists(str(matte_path))):
             mcfg = compiled_mask.cfg
             matte_path = extract_ai_subject_matte_video(
@@ -913,7 +922,7 @@ def prepare_clip_stream(
             )
         lyr_delay_sec = max(0.0, float(lyr.get("delay_sec", 0.0) or 0.0))
         hold_last_mode = str(lyr.get("hold_last_mode", "freeze") or "freeze").strip().lower()
-        pp_tail_frames = max(4, int(round(float(lyr.get("ping_pong_tail_sec", 0.28) or 0.28) * norm_fps)))
+        pp_tail_frames = min(90, max(4, int(round(float(lyr.get("ping_pong_tail_sec", 0.28) or 0.28) * norm_fps))))
         pp_slow = max(1, int(lyr.get("ping_pong_slow", 2) or 2))
         prepared_layers.append({
             "norm_path": lyr_norm_path,
@@ -1320,6 +1329,12 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
         )
     if not recommendations:
         recommendations.append("All automated signal checks passed. Inspect the contact sheet visually via view_file to verify subject framing and transition aesthetics.")
+
+    try:
+        import rembg as _rembg_chk  # noqa: F401
+        has_rembg = True
+    except Exception:
+        has_rembg = False
 
     report = {
         "passed": len(unexpected_black_frames) == 0 and total_frames > 0,

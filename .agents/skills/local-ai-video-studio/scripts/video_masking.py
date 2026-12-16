@@ -178,6 +178,10 @@ def build_alpha_mask(width, height, mask_cfg):
     w, h = int(width), int(height)
     m_type = cfg["type"]
 
+    if m_type == "ai_subject":
+        raise ValueError(
+            "Dynamic 'ai_subject' masks cannot be built statically; use CompiledLayerMask with per-frame matte_u8."
+        )
     if m_type == "full":
         alpha = np.ones((h, w), dtype=np.float32)
     else:

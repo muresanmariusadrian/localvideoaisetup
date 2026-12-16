@@ -133,6 +133,179 @@ class TestVideoMasking(unittest.TestCase):
         self.assertEqual(vis.shape, img.shape)
         self.assertNotEqual(layers_cache_tag([{"mask": "center_third"}]), layers_cache_tag([{"mask": "right_third"}]))
 
+    def test_ai_subject_config_and_tv_range_opacity_solidification(self):
+        cfg = parse_mask_config("ai_subject")
+        self.assertEqual(cfg["type"], "ai_subject")
+        with self.assertRaises(ValueError):
+            build_alpha_mask(160, 90, "ai_subject")
+
+        # Bright red background + dark black foreground pants with TV-range (235) matte
+        w, h = 240, 160
+        bg = np.full((h, w, 3), (20, 30, 240), dtype=np.uint8)
+        fg = np.full((h, w, 3), (12, 12, 12), dtype=np.uint8)
+        matte = np.zeros((h, w), dtype=np.uint8)
+        matte[30:130, 70:170] = 235  # MPEG-4 TV-range max white
+
+        cm = CompiledLayerMask(w, h, {"type": "ai_subject", "feather_px": 2, "erode_px": 0})
+        comp = bg.copy()
+        cm.composite_onto(comp, fg, matte_u8=matte)
+
+        # Deep interior of dark pants must be 100.0% opaque (zero red background bleed-through)
+        center_px = comp[80, 120]
+        self.assertEqual(tuple(int(v) for v in center_px), (12, 12, 12))
+        # Outside matte must remain pure background
+        self.assertEqual(tuple(int(v) for v in comp[10, 10]), (20, 30, 240))
+
+    def test_ai_subject_shadow_and_fg_gain(self):
+        w, h = 240, 160
+        bg = np.full((h, w, 3), 180, dtype=np.uint8)
+        fg = np.full((h, w, 3), 100, dtype=np.uint8)
+        matte = np.zeros((h, w), dtype=np.uint8)
+        matte[40:120, 60:110] = 255
+
+        cm = CompiledLayerMask(
+            w,
+            h,
+            {
+                "type": "ai_subject",
+                "feather_px": 1,
+                "shadow_opacity": 0.45,
+                "shadow_offset_px": [20, 0],
+                "shadow_blur_px": 8,
+                "fg_gain": 1.10,
+            },
+        )
+        comp = bg.copy()
+        cm.composite_onto(comp, fg, matte_u8=matte)
+
+        # Foreground lifted ~10% (100 -> 110)
+        self.assertGreaterEqual(int(comp[80, 85, 0]), 108)
+        # Background directly right of subject (shadow zone x=122) darkened below 180
+        self.assertLess(int(comp[80, 122, 0]), 150)
+        # Far-left background untouched
+        self.assertEqual(int(comp[80, 10, 0]), 180)
+
+    def test_transparent_png_banner_overlay_preserves_alpha(self):
+        import tempfile
+        from PIL import Image
+        from transitions_and_fx import build_image_overlay_plate
+
+        with tempfile.TemporaryDirectory() as td:
+            png_path = os.path.join(td, "tilted_banner.png")
+            im = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+            for y in range(25, 75):
+                for x in range(40, 160):
+                    im.putpixel((x, y), (20, 77, 46, 255))
+            im.save(png_path)
+
+            plate = build_image_overlay_plate(640, 360, png_path, y_pct=30.0, width_pct=50.0, corner_radius=0)
+            self.assertIsNotNone(plate)
+            bgr, alpha = plate
+            # Outer corner of banner bounding box must remain transparent (not filled solid!)
+            self.assertLess(float(alpha[10, 10]), 0.01)
+            # Center of green rectangle must be opaque
+            self.assertGreater(float(alpha[int(360 * 0.30), 320]), 0.95)
+
+    def test_alexandra_cover_generator_smoke(self):
+        import tempfile
+        tools_dir = os.path.join(REPO_ROOT, "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from generate_alexandra_cover import generate_cover
+
+        with tempfile.TemporaryDirectory() as td:
+            src_jpg = os.path.join(td, "src.jpg")
+            out_jpg = os.path.join(td, "cover.jpg")
+            cv2.imwrite(src_jpg, np.full((1920, 1080, 3), 120, dtype=np.uint8))
+            generate_cover(
+                input_path=src_jpg,
+                output_path=out_jpg,
+                top_text="Cărțile mele neterminate",
+                bottom_lines=["în timp ce mă văd că", "încep o lectură nouă"],
+                center_y_pct=24.0,
+                top_angle_deg=3.0,
+            )
+            self.assertTrue(os.path.exists(out_jpg))
+            cov = cv2.imread(out_jpg)
+            self.assertEqual(cov.shape, (1920, 1080, 3))
+
+    def test_layer_delay_ping_pong_and_matte_path_render(self):
+        import json
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            src_mp4 = os.path.join(td, "base.mp4")
+            matte_mp4 = os.path.join(td, "matte.mp4")
+            tl_json = os.path.join(td, "tl.json")
+            out_mp4 = os.path.join(td, "out.mp4")
+
+            w, h, fps = 320, 180, 25
+            wr_s = cv2.VideoWriter(src_mp4, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h), True)
+            wr_m = cv2.VideoWriter(matte_mp4, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h), True)
+            for i in range(25):
+                frm = np.full((h, w, 3), (40 + i * 4, 90, 140), dtype=np.uint8)
+                wr_s.write(frm)
+                m = np.zeros((h, w, 3), dtype=np.uint8)
+                if i >= 8:
+                    m[40:140, 100:220] = 255
+                wr_m.write(m)
+            wr_s.release()
+            wr_m.release()
+
+            tl = {
+                "resolution": "source",
+                "fps": 25,
+                "export_quality": "instagram_max",
+                "loudnorm": False,
+                "clips": [
+                    {
+                        "path": src_mp4,
+                        "start_sec": 0.0,
+                        "duration_sec": 1.0,
+                        "mute": True,
+                        "layers": [
+                            {
+                                "path": src_mp4,
+                                "start_sec": 0.0,
+                                "duration_sec": 0.4,
+                                "delay_sec": 0.2,
+                                "hold_first_frame": True,
+                                "hold_last_frame": True,
+                                "hold_last_mode": "ping_pong",
+                                "ping_pong_tail_sec": 0.2,
+                                "ping_pong_slow": 2,
+                                "mask": "left_half",
+                                "mute": True,
+                            },
+                            {
+                                "path": src_mp4,
+                                "start_sec": 0.0,
+                                "duration_sec": 1.0,
+                                "matte_path": matte_mp4,
+                                "mask": {"type": "ai_subject", "shadow_opacity": 0.3, "fg_gain": 1.05},
+                                "mute": True,
+                            },
+                        ],
+                    }
+                ],
+            }
+            with open(tl_json, "w", encoding="utf-8") as f:
+                json.dump(tl, f)
+
+            cli = os.path.join(SCRIPTS_DIR, "video_studio_cli.py")
+            res = subprocess.run(
+                [sys.executable, cli, "render", "--timeline", tl_json, "--output", out_mp4],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"CLI render failed:\n{res.stderr}\n{res.stdout}")
+            self.assertTrue(os.path.exists(out_mp4))
+            cap = cv2.VideoCapture(out_mp4)
+            n_out = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap.release()
+            self.assertGreaterEqual(n_out, 22)
+
 
 if __name__ == "__main__":
     unittest.main()
