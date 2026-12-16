@@ -9,7 +9,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
 
 ## Fixed Paths & Defaults (No Discovery Needed)
 - **Unified CLI Wrapper**: `.\studio.cmd` (Windows) or `./studio` (macOS) — automatically invokes the right Python + `scripts/video_studio_cli.py`.
-- **Presets**: `.agents/skills/local-ai-video-studio/references/presets.json` (`alexandra_reel`, `sony_cinema_reel`, `sony_4k_master`)
+- **Presets**: `.agents/skills/local-ai-video-studio/references/presets.json` (`alexandra_reel`, `alexandra_cinema_window`, `sony_cinema_reel`, `sony_4k_master`)
 - **Camera Inputs**: `D:\SonyCamera\{DD_MM_YYYY}\Video\` (Windows) or `~/SonyCamera/{DD_MM_YYYY}/Video/` (macOS, or `studio_config.json`)
 - **Final Export Folder (DEFAULT)**: `<MediaRoot>/EditateVideo/<name>.mp4`
 - **Project JSONs**: `projects/<name>.json`
@@ -30,7 +30,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    - Start with `"preset": "alexandra_reel"` or `"preset": "sony_cinema_reel"` (inherits resolution, 25fps, tone, subtitle style, and question styling).
    - Cut unwanted parts by splitting one source into `clips[]` (`start_sec` + `duration_sec`), alternating lossless 4K `crop_scale` (`1.0` Wide → `1.16` Centered → `1.28` Medium → `1.40` Close-Up) to avoid jump cuts.
    - Add on-screen interviewer questions with a single `"questions": [{"start_sec": ..., "end_sec": ..., "text": "..."}]` entry — Python automatically mutes the off-camera voice, adds real Cherry MX Blue keyboard SFX, and renders the Georgia `typewriter_drop` header.
-   - Tune look via `color_adjust` (`temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity`, chroma-only `denoise <= 50`, luma-only `sharpen`, `dehaze`).
+   - Tune look via `color_adjust` (`temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity`, chroma-only `denoise <= 50`, luma-only `sharpen`, `dehaze`, plus cinema look: `bloom`, `halation`, `vignette`, `film_grain`, 3D `.cube` `lut_path`/`lut_strength`, `shadow_tint`/`highlight_tint`) and optional `voice_enhance: "dji_studio"`.
 
 3. **Render & Visual QC**
    ```bash

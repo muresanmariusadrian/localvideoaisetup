@@ -957,7 +957,7 @@ def prepare_clip_stream(
         if color_grade:
             frame = apply_color_grade(frame, color_grade)
         if use_color_adjust:
-            frame = apply_color_adjust(frame, color_adjust)
+            frame = apply_color_adjust(frame, color_adjust, frame_idx=out_idx)
         if title_plate is not None:
             frame = composite_title_on_frame(frame, title_plate, out_idx, total_v_frames)
         return frame
@@ -1123,6 +1123,32 @@ def prepare_clip_stream(
     return meta, norm_path, total_v_frames, _video_gen()
 
 
+def build_voice_enhance_filter(voice_enhance):
+    """Returns an FFmpeg audio filter chain tuned for clean indoor DJI Mic Mini 2 dialogue,
+    or None when disabled."""
+    if not voice_enhance:
+        return None
+    mode = "dji_studio" if voice_enhance is True else str(voice_enhance).strip().lower()
+    if mode in ("none", "off", "false", "0"):
+        return None
+    if mode == "subtle":
+        return (
+            "highpass=f=75:poles=2,"
+            "equalizer=f=380:t=q:w=1.4:g=-1.0,"
+            "equalizer=f=3400:t=q:w=1.4:g=1.2,"
+            "acompressor=threshold=-22dB:ratio=1.8:attack=15:release=150:makeup=1"
+        )
+    # Default: "dji_studio" (rumble cut + gentle warmth + apartment boxiness cut + presence + soft de-ess + smooth compression)
+    return (
+        "highpass=f=80:poles=2,"
+        "equalizer=f=180:t=q:w=1.2:g=1.8,"
+        "equalizer=f=380:t=q:w=1.4:g=-1.5,"
+        "equalizer=f=3400:t=q:w=1.3:g=1.8,"
+        "equalizer=f=7200:t=q:w=2.0:g=-1.6,"
+        "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=140:makeup=2"
+    )
+
+
 def mux_master_audio_wav(
     video_only_path,
     master_wav_path,
@@ -1130,9 +1156,10 @@ def mux_master_audio_wav(
     total_duration_sec,
     loudnorm=True,
     audio_bitrate="320k",
+    voice_enhance=False,
 ):
     """Muxes a pre-mixed stereo master WAV track into `video_only_path` producing a universal
-    MP4 (H.264 yuv420p + 48kHz AAC stereo + faststart + optional -14 LUFS loudness normalization)."""
+    MP4 (H.264 yuv420p + 48kHz AAC stereo + faststart + optional DJI Mic 2 voice polish & -14 LUFS loudness normalization)."""
     if not master_wav_path or not os.path.exists(master_wav_path):
         if video_only_path != final_output_path:
             os.replace(video_only_path, final_output_path)
@@ -1149,8 +1176,14 @@ def mux_master_audio_wav(
         "-map", "1:a:0",
         "-c:v", "copy",
     ]
+    af_parts = []
+    ve_chain = build_voice_enhance_filter(voice_enhance)
+    if ve_chain:
+        af_parts.append(ve_chain)
     if loudnorm and total_duration_sec >= 1.0:
-        cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]
+        af_parts.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+    if af_parts:
+        cmd += ["-af", ",".join(af_parts)]
     cmd += [
         "-c:a", "aac",
         "-ar", "48000",
@@ -1591,6 +1624,7 @@ def cmd_render(args):
     zoom_moments = tl.get("zoom_moments", []) or []
     auto_subs_ro = bool(tl.get("auto_subtitles_ro", False))
     loudnorm = bool(tl.get("loudnorm", True))
+    voice_enhance = tl.get("voice_enhance", False)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     audio_cfg = tl.get("audio", None)
@@ -1982,6 +2016,7 @@ def cmd_render(args):
                     total_dur,
                     loudnorm=loudnorm,
                     audio_bitrate=audio_bitrate,
+                    voice_enhance=voice_enhance,
                 )
                 if os.path.exists(video_target_path) and video_target_path != args.output:
                     os.remove(video_target_path)
@@ -2055,6 +2090,7 @@ def cmd_render(args):
         "subtitle_style": global_sub_style if subtitle_cues else None,
         "transition_sfx_enabled": enable_sfx,
         "loudnorm_enabled": loudnorm,
+        "voice_enhance": voice_enhance if voice_enhance else False,
         "beat_sync": {"enabled": bool(beat_info), "estimated_bpm": beat_info.get("estimated_bpm")} if beat_info else None,
         "color_grade": global_color_grade or "per_clip",
         "hardware_telemetry": {

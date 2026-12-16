@@ -5,15 +5,16 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 ## Top-Level Fields
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `preset` | string | *(none)* | Named studio preset from `references/presets.json`: `"alexandra_reel"`, `"sony_cinema_reel"`, `"sony_4k_master"`. Merges defaults (including `color_adjust`) with any overrides below. |
+| `preset` | string | *(none)* | Named studio preset from `references/presets.json`: `"alexandra_reel"`, `"alexandra_cinema_window"`, `"sony_cinema_reel"`, `"sony_4k_master"`. Merges defaults (including `color_adjust`) with any overrides below. |
 | `resolution` | string | `"9:16"` | `"9:16"` (1080×1920), `"9:16_4k"`, `"4:5"`, `"1:1"`, `"16:9"`, `"4k"`, `"source"` |
 | `fps` | int/str | `25` | `25` (Sony PAL), `50`, `60`, `"source"` |
 | `export_quality` | string | `"master_max"` | `"master_max"` (x264 CRF 15, `slow`, max 80M, Level 5.1, AAC 320k) or `"instagram_max"` (x264 CRF 17, `medium`, max 18M, Level 4.1, AAC 192k) |
 | `encoder` / `crf` / `x264_preset` | str/int/str | from profile | Override encoder (`"libx264"` or `"h264_amf"`), CRF, or x264 preset (`"slow"`, `"medium"`, etc.) |
 | `color_grade` | string | `"none"` | Keep `"none"` for pure Sony S-Cinetone |
-| `color_adjust` | object | `{}` | `temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); `denoise` (`1..50` chroma-only, `>50` light luma), `sharpen` (`0..100` luma-only), `dehaze` (`0..100`). Pass `{}` to clear preset defaults. |
+| `color_adjust` | object | `{}` | `temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); `denoise` (`1..50` chroma-only, `>50` light luma), `sharpen` (`0..100` luma-only), `dehaze` (`0..100`); cinema look: `bloom` (`0..100`, Pro-Mist glow), `halation` (`0..100`), `vignette` (`0..100`, optional `vignette_midpoint`), `film_grain` (`0..100` animated luma-only 35mm grain), `lut_path` + `lut_strength` (`0..100`, 3D `.cube` LUT), `shadow_tint` / `highlight_tint` (`"cool_slate"`, `"cool_teal"`, `"emerald_subtle"`, `"warm_espresso"`, `"warm_cream"`, `"warm_gold"`, `"#RRGGBB"`, or `{"color":...,"strength":...}`) with `shadow_tint_strength` / `highlight_tint_strength`. Pass `{}` to clear preset defaults. |
 | `fade_in_sec` / `fade_out_sec` | float | `0.0` | Smooth S-curve cinema fade-in/out from/to black |
 | `loudnorm` | bool | `true` | Normalizes master stereo audio to `-14 LUFS` / `-1.5 dBTP` |
+| `voice_enhance` | bool/str | `false` | Optional FFmpeg studio voice chain for DJI Mic Mini 2 before `loudnorm`: `true` / `"dji_studio"` (80Hz highpass, warmth + presence EQ, room-mud cut, gentle de-esser, 2.4:1 compressor) or `"subtle"` |
 | `stabilize` | bool/str/obj | `false` | Cinema L1 Optimal-Path optical stabilization (`true`/`"cinema"` = `1.10×`, `"gentle"` = `1.06×`, `"strong"` = `1.14×`, `"tripod"` = `1.12×` lock-down, or `{"mode":"cinema","crop_scale":1.10}`). Can also be set per clip. |
 | `motion_blur` | bool/str/obj | `false` | Optical-flow directional motion blur for high-shutter footage (e.g. 50fps @ 1/500s → natural 180° look): `"subtle"` (90°), `true`/`"cinema"` (180°), `"strong"` (270°), `"dreamy"` (360°), or `{"shutter_angle":180,"samples":9,"quality":"cinema","occlusion_guard":true}`. Can also be set per clip. |
 | `audio` | object | `null` | Optional music: `{"path": "...", "volume": 0.35, "duck_under_video_audio": true}` |

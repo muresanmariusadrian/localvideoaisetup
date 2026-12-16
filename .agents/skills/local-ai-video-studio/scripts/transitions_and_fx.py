@@ -188,13 +188,372 @@ def _get_cached_tone_luts(brightness, contrast, highlights, shadows, saturation)
     return res
 
 
+_CUBE_LUT_CACHE = {}
+_VIGNETTE_CACHE = {}
+_GRAIN_BANK = None
+
+_SPLIT_TONE_PRESETS = {
+    "cool_slate": (0.86, 0.94, 1.08),      # RGB neutral-cool slate shadows
+    "cool_teal": (0.82, 0.98, 1.06),       # Subtle cinema teal shadows
+    "emerald_subtle": (0.88, 1.03, 0.96),  # Subtle forest emerald tint
+    "warm_espresso": (1.06, 0.97, 0.88),   # Cozy rich brown shadows
+    "warm_cream": (1.06, 1.01, 0.91),      # Soft creamy skin-safe highlights
+    "warm_gold": (1.10, 1.02, 0.86),       # Golden sunlight highlights
+    "neutral": (1.0, 1.0, 1.0),
+}
+
+
+def _parse_tint_spec(spec, default_strength=0.0):
+    """Parses a split-tone spec (preset name, '#RRGGBB', or {'color': ..., 'strength': ...})
+    into ((r_mul, g_mul, b_mul), strength_0_100)."""
+    if not spec:
+        return None, 0.0
+    strength = float(default_strength or 0.0)
+    color_val = spec
+    if isinstance(spec, dict):
+        color_val = spec.get("color") or spec.get("preset") or ""
+        if "strength" in spec and spec["strength"] is not None:
+            strength = float(spec["strength"])
+    if not isinstance(color_val, str):
+        return None, 0.0
+    key = color_val.strip().lower()
+    if not key or key == "none" or key == "neutral":
+        return None, 0.0
+    if key in _SPLIT_TONE_PRESETS:
+        rgb = _SPLIT_TONE_PRESETS[key]
+        if strength <= 0.0:
+            strength = 18.0
+        return rgb, float(np.clip(strength, 0.0, 100.0))
+    if key.startswith("#") and len(key) == 7:
+        try:
+            r = int(key[1:3], 16) / 255.0
+            g = int(key[3:5], 16) / 255.0
+            b = int(key[5:7], 16) / 255.0
+            mean_c = max((r + g + b) / 3.0, 1e-4)
+            # Normalize around 1.0 so luminance is preserved while hue shifts cleanly
+            rgb = (
+                float(np.clip(r / mean_c, 0.65, 1.35)),
+                float(np.clip(g / mean_c, 0.65, 1.35)),
+                float(np.clip(b / mean_c, 0.65, 1.35)),
+            )
+            if strength <= 0.0:
+                strength = 18.0
+            return rgb, float(np.clip(strength, 0.0, 100.0))
+        except ValueError:
+            return None, 0.0
+    return None, 0.0
+
+
+def _get_cached_split_tone_lut(shadow_spec, highlight_spec, shadow_strength=0.0, highlight_strength=0.0):
+    """Builds and caches a 1D 3-channel BGR LUT for smooth Hermite shadow/highlight split-toning.
+    Anchors pure black (0) and pure white (255) so blacks stay clean and highlights never clip."""
+    sh_rgb, sh_str = _parse_tint_spec(shadow_spec, shadow_strength)
+    hi_rgb, hi_str = _parse_tint_spec(highlight_spec, highlight_strength)
+    if (sh_rgb is None or sh_str < 0.5) and (hi_rgb is None or hi_str < 0.5):
+        return None
+    cache_key = ("split_tone", sh_rgb, round(sh_str, 1), hi_rgb, round(hi_str, 1))
+    if cache_key in _PRESET_LUT_CACHE:
+        return _PRESET_LUT_CACHE[cache_key]
+
+    x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+    # Smooth weights with black/white anchors (mirrors Lightroom split-toning falloff)
+    w_sh = (x / (x + 0.05)) * np.power(1.0 - x, 2.2)
+    w_hi = ((1.0 - x) / ((1.0 - x) + 0.05)) * np.power(x, 2.0)
+
+    lut_bgr = np.empty((1, 256, 3), dtype=np.uint8)
+    # Channel order in BGR: idx 0 = B (rgb[2]), idx 1 = G (rgb[1]), idx 2 = R (rgb[0])
+    for bgr_idx, rgb_idx in ((0, 2), (1, 1), (2, 0)):
+        c = x.copy()
+        if sh_rgb is not None and sh_str >= 0.5:
+            delta_sh = (sh_rgb[rgb_idx] - 1.0) * (sh_str / 100.0) * 0.45
+            c = c + delta_sh * w_sh
+        if hi_rgb is not None and hi_str >= 0.5:
+            delta_hi = (hi_rgb[rgb_idx] - 1.0) * (hi_str / 100.0) * 0.40
+            c = c + delta_hi * w_hi
+        lut_bgr[0, :, bgr_idx] = np.clip(np.round(c * 255.0), 0, 255).astype(np.uint8)
+
+    _PRESET_LUT_CACHE[cache_key] = lut_bgr
+    return lut_bgr
+
+
+def load_cube_lut(lut_path):
+    """Loads and caches an Adobe .cube 3D LUT file (supports LUT_3D_SIZE 17/33/65 and DOMAIN_MIN/MAX).
+    Returns dict {'size': N, 'table': float32(N,N,N,3) in BGR order, 'domain_min': (3,), 'domain_max': (3,)}."""
+    if not lut_path or not isinstance(lut_path, str):
+        return None
+    abs_path = os.path.abspath(os.path.expanduser(lut_path))
+    if not os.path.isfile(abs_path):
+        raise FileNotFoundError(f"3D LUT file not found: {abs_path}")
+    mtime = os.path.getmtime(abs_path)
+    cache_key = (abs_path, mtime)
+    if cache_key in _CUBE_LUT_CACHE:
+        return _CUBE_LUT_CACHE[cache_key]
+
+    size = None
+    domain_min = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    domain_max = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    rows = []
+    with open(abs_path, "r", encoding="utf-8", errors="ignore") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            upper = line.upper()
+            if upper.startswith("TITLE") or upper.startswith("LUT_1D_SIZE"):
+                continue
+            if upper.startswith("LUT_3D_SIZE"):
+                size = int(line.split()[1])
+                continue
+            if upper.startswith("DOMAIN_MIN"):
+                parts = line.split()[1:4]
+                if len(parts) == 3:
+                    domain_min = np.array([float(v) for v in parts], dtype=np.float32)
+                continue
+            if upper.startswith("DOMAIN_MAX"):
+                parts = line.split()[1:4]
+                if len(parts) == 3:
+                    domain_max = np.array([float(v) for v in parts], dtype=np.float32)
+                continue
+            parts = line.split()
+            if len(parts) >= 3:
+                try:
+                    rows.append((float(parts[0]), float(parts[1]), float(parts[2])))
+                except ValueError:
+                    continue
+
+    if size is None or size < 2 or len(rows) != size * size * size:
+        raise ValueError(
+            f"Invalid .cube 3D LUT '{abs_path}': expected {size**3 if size else 'N^3'} entries, got {len(rows)}"
+        )
+
+    # Adobe .cube ordering: R varies fastest, then G, then B -> shape (B, G, R, 3) in RGB values
+    arr_rgb = np.asarray(rows, dtype=np.float32).reshape((size, size, size, 3))
+    # Store output values in BGR order so direct lookup produces BGR frames
+    arr_bgr = np.ascontiguousarray(arr_rgb[:, :, :, ::-1])
+    parsed = {
+        "size": size,
+        "table_bgr": arr_bgr,
+        "domain_min": domain_min,
+        "domain_max": domain_max,
+    }
+    if len(_CUBE_LUT_CACHE) > 8:
+        _CUBE_LUT_CACHE.clear()
+    _CUBE_LUT_CACHE[cache_key] = parsed
+    return parsed
+
+
+def _apply_cube_lut(frame_bgr, lut_path, strength_0_100=100.0):
+    """Applies a 3D .cube LUT with vectorized trilinear interpolation and blend strength (0..100)."""
+    strength = float(np.clip(strength_0_100, 0.0, 100.0)) / 100.0
+    if strength < 0.005 or not lut_path:
+        return frame_bgr
+    lut = load_cube_lut(lut_path)
+    if lut is None:
+        return frame_bgr
+
+    n = lut["size"]
+    tbl = lut["table_bgr"]  # (B, G, R, 3) -> BGR
+    dmin = lut["domain_min"]
+    dmax = np.maximum(lut["domain_max"] - dmin, 1e-5)
+
+    # Normalize BGR -> (r, g, b) indices in [0, n-1]
+    scale_r = (n - 1.0) / (255.0 * dmax[0])
+    scale_g = (n - 1.0) / (255.0 * dmax[1])
+    scale_b = (n - 1.0) / (255.0 * dmax[2])
+
+    r = np.clip((frame_bgr[:, :, 2].astype(np.float32) - dmin[0] * 255.0) * scale_r, 0.0, n - 1.0001)
+    g = np.clip((frame_bgr[:, :, 1].astype(np.float32) - dmin[1] * 255.0) * scale_g, 0.0, n - 1.0001)
+    b = np.clip((frame_bgr[:, :, 0].astype(np.float32) - dmin[2] * 255.0) * scale_b, 0.0, n - 1.0001)
+
+    r0 = r.astype(np.int32)
+    g0 = g.astype(np.int32)
+    b0 = b.astype(np.int32)
+    r1 = r0 + 1
+    g1 = g0 + 1
+    b1 = b0 + 1
+
+    dr = (r - r0)[:, :, None]
+    dg = (g - g0)[:, :, None]
+    db = (b - b0)[:, :, None]
+
+    # Trilinear interpolation across the 8 cube corners
+    c00 = tbl[b0, g0, r0] * (1.0 - dr) + tbl[b0, g0, r1] * dr
+    c01 = tbl[b0, g1, r0] * (1.0 - dr) + tbl[b0, g1, r1] * dr
+    c10 = tbl[b1, g0, r0] * (1.0 - dr) + tbl[b1, g0, r1] * dr
+    c11 = tbl[b1, g1, r0] * (1.0 - dr) + tbl[b1, g1, r1] * dr
+
+    c0 = c00 * (1.0 - dg) + c01 * dg
+    c1 = c10 * (1.0 - dg) + c11 * dg
+    out_f = c0 * (1.0 - db) + c1 * db
+    graded = np.clip(np.round(out_f * 255.0), 0, 255).astype(np.uint8)
+    if strength >= 0.995:
+        return graded
+    return cv2.addWeighted(graded, strength, frame_bgr, 1.0 - strength, 0)
+
+
+def _apply_optical_bloom_halation(frame_bgr, bloom_0_100=0.0, halation_0_100=0.0):
+    """Emulates a Black Pro-Mist 1/8-1/4 optical diffusion filter (bloom) and subtle
+    35mm film halation at 1/4 resolution using screen blending to preserve eye sharpness."""
+    b_amt = float(np.clip(bloom_0_100, 0.0, 100.0)) / 100.0
+    h_amt = float(np.clip(halation_0_100, 0.0, 100.0)) / 100.0
+    if b_amt < 0.005 and h_amt < 0.005:
+        return frame_bgr
+
+    h, w = frame_bgr.shape[:2]
+    qw, qh = max(w // 4, 32), max(h // 4, 32)
+    small = cv2.resize(frame_bgr, (qw, qh), interpolation=cv2.INTER_AREA).astype(np.float32) * (1.0 / 255.0)
+    # Rec.709 luma at 1/4 res
+    luma = 0.114 * small[:, :, 0] + 0.587 * small[:, :, 1] + 0.299 * small[:, :, 2]
+
+    glow_small = np.zeros_like(small)
+    if b_amt >= 0.005:
+        # Soft-knee highlight isolation above 0.62 so skin highlights bloom gently without muddying shadows
+        mask_b = np.clip((luma - 0.62) / 0.38, 0.0, 1.0)
+        mask_b = mask_b * mask_b * (3.0 - 2.0 * mask_b)
+        hi_b = small * mask_b[:, :, None]
+        g_tight = cv2.GaussianBlur(hi_b, (0, 0), sigmaX=max(qw * 0.014, 2.5))
+        g_wide = cv2.GaussianBlur(hi_b, (0, 0), sigmaX=max(qw * 0.042, 7.0))
+        glow_small += (0.55 * g_tight + 0.45 * g_wide) * (b_amt * 0.42)
+
+    if h_amt >= 0.005:
+        # Film halation: warm red-orange scatter around very bright highlights (luma > 0.78)
+        mask_h = np.clip((luma - 0.78) / 0.22, 0.0, 1.0)
+        mask_h = mask_h * mask_h
+        hi_h = small * mask_h[:, :, None]
+        hal = cv2.GaussianBlur(hi_h, (0, 0), sigmaX=max(qw * 0.022, 4.0))
+        # BGR warm red-orange weighting
+        hal[:, :, 0] *= 0.12
+        hal[:, :, 1] *= 0.36
+        hal[:, :, 2] *= 1.00
+        glow_small += hal * (h_amt * 0.45)
+
+    glow_u8 = np.clip(np.round(glow_small * 255.0), 0, 255).astype(np.uint8)
+    glow_full = cv2.resize(glow_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    # Pure OpenCV SIMD Screen blend: out = base + (glow - (base * glow) / 255)
+    # Zero full-res uint16/float32 NumPy allocations (~10x faster than uint16 NumPy)
+    prod = cv2.multiply(frame_bgr, glow_full, scale=1.0 / 255.0)
+    return cv2.add(frame_bgr, cv2.subtract(glow_full, prod))
+
+
+def _apply_cinematic_vignette(frame_bgr, strength_0_100=0.0, midpoint=0.55):
+    """Applies a cached smooth radial vignette shifted slightly upward for vertical 9:16 portraits."""
+    s = float(np.clip(strength_0_100, 0.0, 100.0)) / 100.0
+    if s < 0.005:
+        return frame_bgr
+    h, w = frame_bgr.shape[:2]
+    mp = float(np.clip(midpoint, 0.25, 0.85))
+    key = (h, w, round(s, 3), round(mp, 2))
+    vig_u8_3ch = _VIGNETTE_CACHE.get(key)
+    if vig_u8_3ch is None:
+        if len(_VIGNETTE_CACHE) > 12:
+            _VIGNETTE_CACHE.clear()
+        cy = 0.44 if h > w else 0.50
+        yy = (np.linspace(0.0, 1.0, h, dtype=np.float32) - cy) / max(1.0 - cy, cy)
+        xx = (np.linspace(0.0, 1.0, w, dtype=np.float32) - 0.5) / 0.5
+        # Soft elliptical radius normalized so corners reach ~1.41
+        r = np.sqrt(xx[None, :] ** 2 + (yy[:, None] * 0.92) ** 2)
+        # Smoothstep falloff starting around midpoint
+        t = np.clip((r - mp) / max(1.42 - mp, 0.25), 0.0, 1.0)
+        falloff = t * t * (3.0 - 2.0 * t)
+        # Max corner darkening capped at ~38% at strength=100 so corners never crush to black
+        gain = np.clip(1.0 - (s * 0.38) * falloff, 0.55, 1.0)
+        vig_u8 = np.clip(np.round(gain * 255.0), 128, 255).astype(np.uint8)
+        vig_u8_3ch = np.ascontiguousarray(cv2.merge([vig_u8, vig_u8, vig_u8]))
+        _VIGNETTE_CACHE[key] = vig_u8_3ch
+
+    return cv2.multiply(frame_bgr, vig_u8_3ch, scale=1.0 / 255.0)
+
+
+_GRAIN_SHEET_CACHE = {}
+
+
+def _get_film_grain_bank():
+    """Lazily builds 8 seamless 256x256 organic 35mm halide grain tiles (int16 centered at 0)."""
+    global _GRAIN_BANK
+    if _GRAIN_BANK is not None:
+        return _GRAIN_BANK
+    rng = np.random.default_rng(2026035)
+    bank = []
+    for _ in range(8):
+        raw = rng.standard_normal((256, 256)).astype(np.float32)
+        padded = np.pad(raw, 2, mode="wrap")
+        soft = cv2.GaussianBlur(padded, (3, 3), sigmaX=0.60, borderType=cv2.BORDER_REFLECT_101)[2:-2, 2:-2]
+        soft = soft / max(float(np.std(soft)), 1e-4)
+        bank.append(np.clip(np.round(soft * 12.0), -42, 42).astype(np.int16))
+    _GRAIN_BANK = bank
+    return _GRAIN_BANK
+
+
+def _get_film_grain_sheets(h, w, strength_0_100):
+    """Lazily builds and caches 4 pre-tiled (h+128, w+128) positive/negative uint8 grain sheets
+    for zero-copy O(1) per-frame slicing + OpenCV SIMD cv2.add/cv2.subtract."""
+    key = (h, w, round(float(strength_0_100), 1))
+    sheets = _GRAIN_SHEET_CACHE.get(key)
+    if sheets is not None:
+        return sheets
+    if len(_GRAIN_SHEET_CACHE) > 8:
+        _GRAIN_SHEET_CACHE.clear()
+
+    s = float(np.clip(strength_0_100, 0.0, 100.0)) / 100.0
+    bank = _get_film_grain_bank()
+    th, tw = h + 128, w + 128
+    reps_y = (th + 255) // 256
+    reps_x = (tw + 255) // 256
+    sheets = []
+    for idx in range(4):
+        tile_scaled = np.round(bank[idx].astype(np.float32) * s).astype(np.int16)
+        tiled = np.tile(tile_scaled, (reps_y, reps_x))[:th, :tw]
+        pos_u8 = np.ascontiguousarray(np.clip(tiled, 0, 255).astype(np.uint8))
+        neg_u8 = np.ascontiguousarray(np.clip(-tiled, 0, 255).astype(np.uint8))
+        sheets.append((pos_u8, neg_u8))
+    _GRAIN_SHEET_CACHE[key] = sheets
+    return sheets
+
+
+def _apply_film_grain_y(y_ch, strength_0_100=0.0, frame_idx=0):
+    """Applies subtle, animated, midtone-weighted luma-only 35mm film grain to Y channel
+    using zero-copy pre-tiled sheets and OpenCV SIMD add/subtract."""
+    s = float(np.clip(strength_0_100, 0.0, 100.0)) / 100.0
+    if s < 0.005:
+        return y_ch
+    h, w = y_ch.shape
+    sheets = _get_film_grain_sheets(h, w, strength_0_100)
+    f_idx = int(frame_idx)
+    pos_sheet, neg_sheet = sheets[f_idx & 3]
+    # Deterministic per-frame O(1) view slice (zero copy, zero allocation!)
+    dy = (f_idx * 53 + 17) & 127
+    dx = (f_idx * 97 + 31) & 127
+    pos_view = pos_sheet[dy : dy + h, dx : dx + w]
+    neg_view = neg_sheet[dy : dy + h, dx : dx + w]
+
+    # Midtone protection mask in uint8 (pure blacks & pure whites stay clean)
+    if "mid_w_u8_lut" not in _PRESET_LUT_CACHE:
+        mx = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        _PRESET_LUT_CACHE["mid_w_u8_lut"] = np.clip(np.round(np.clip(4.0 * mx * (1.0 - mx), 0.18, 1.0) * 255.0), 1, 255).astype(np.uint8)
+    mid_w = cv2.LUT(y_ch, _PRESET_LUT_CACHE["mid_w_u8_lut"])
+    pos_w = cv2.multiply(pos_view, mid_w, scale=1.0 / 255.0)
+    neg_w = cv2.multiply(neg_view, mid_w, scale=1.0 / 255.0)
+    return cv2.subtract(cv2.add(y_ch, pos_w), neg_w)
+
+
 def has_active_color_adjust(adjust_cfg):
-    """Returns True if any color/tone adjustment slider is non-zero."""
+    """Returns True if any color/tone/cinema adjustment parameter is active."""
     if not isinstance(adjust_cfg, dict):
         return False
-    for k in ("brightness", "contrast", "saturation", "highlights", "shadows", "clarity", "denoise", "dehaze", "temperature", "tint", "sharpen"):
+    for k in (
+        "brightness", "contrast", "saturation", "highlights", "shadows",
+        "clarity", "denoise", "dehaze", "temperature", "tint", "sharpen",
+        "bloom", "halation", "vignette", "film_grain",
+    ):
         if abs(float(adjust_cfg.get(k, 0.0) or 0.0)) >= 0.5:
             return True
+    if adjust_cfg.get("lut_path") and float(adjust_cfg.get("lut_strength", 100.0) or 0.0) >= 0.5:
+        return True
+    sh_rgb, sh_str = _parse_tint_spec(adjust_cfg.get("shadow_tint"), adjust_cfg.get("shadow_tint_strength", 0.0))
+    hi_rgb, hi_str = _parse_tint_spec(adjust_cfg.get("highlight_tint"), adjust_cfg.get("highlight_tint_strength", 0.0))
+    if (sh_rgb is not None and sh_str >= 0.5) or (hi_rgb is not None and hi_str >= 0.5):
+        return True
     return False
 
 
@@ -239,10 +598,12 @@ def _apply_fast_dehaze(frame_bgr, strength_0_100):
     return cv2.addWeighted(out_u8, 0.85, frame_bgr, 0.15, 0)
 
 
-def apply_color_adjust(frame_bgr, adjust_cfg):
-    """Applies simple, cinematic video tone adjustments:
-    brightness, contrast, saturation, highlights, shadows, clarity, and optional denoise & dehaze.
-    Uses cached 1D LUTs in YCrCb and downscaled local passes for minimal CPU/RAM overhead."""
+def apply_color_adjust(frame_bgr, adjust_cfg, frame_idx=0):
+    """Applies cinematic video tone & look adjustments:
+    brightness, contrast, saturation, highlights, shadows, clarity, denoise, dehaze,
+    temperature, tint, sharpen, 3D .cube LUT, shadow/highlight split-toning,
+    optical bloom/halation, radial vignette, and animated 35mm film grain.
+    Uses cached LUTs/masks and downscaled local passes for minimal CPU/RAM overhead."""
     if not has_active_color_adjust(adjust_cfg):
         return frame_bgr
 
@@ -257,6 +618,17 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
     temperature = float(adjust_cfg.get("temperature", 0.0) or 0.0)
     tint = float(adjust_cfg.get("tint", 0.0) or 0.0)
     sharpen = float(adjust_cfg.get("sharpen", 0.0) or 0.0)
+    bloom = float(adjust_cfg.get("bloom", 0.0) or 0.0)
+    halation = float(adjust_cfg.get("halation", 0.0) or 0.0)
+    vignette = float(adjust_cfg.get("vignette", 0.0) or 0.0)
+    vignette_midpoint = float(adjust_cfg.get("vignette_midpoint", 0.55) or 0.55)
+    film_grain = float(adjust_cfg.get("film_grain", 0.0) or 0.0)
+    lut_path = adjust_cfg.get("lut_path", None)
+    lut_strength = float(adjust_cfg.get("lut_strength", 100.0) if adjust_cfg.get("lut_strength") is not None else 100.0)
+    shadow_tint = adjust_cfg.get("shadow_tint", None)
+    shadow_tint_strength = float(adjust_cfg.get("shadow_tint_strength", 0.0) or 0.0)
+    highlight_tint = adjust_cfg.get("highlight_tint", None)
+    highlight_tint_strength = float(adjust_cfg.get("highlight_tint_strength", 0.0) or 0.0)
 
     out = frame_bgr
 
@@ -282,6 +654,15 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
             _PRESET_LUT_CACHE[wb_key] = lut_bgr
         out = cv2.LUT(out, _PRESET_LUT_CACHE[wb_key])
 
+    # 1c. Optional 3D .cube LUT (film emulation / show LUT with adjustable blend)
+    if lut_path and lut_strength >= 0.5:
+        out = _apply_cube_lut(out, lut_path, lut_strength)
+
+    # 1d. Optional Shadow / Highlight Split-Toning (cached 1D 3-channel Hermite LUT)
+    split_lut = _get_cached_split_tone_lut(shadow_tint, highlight_tint, shadow_tint_strength, highlight_tint_strength)
+    if split_lut is not None:
+        out = cv2.LUT(out, split_lut)
+
     need_ycrcb = (
         abs(brightness) >= 0.5
         or abs(contrast) >= 0.5
@@ -291,79 +672,92 @@ def apply_color_adjust(frame_bgr, adjust_cfg):
         or abs(clarity) >= 0.5
         or denoise >= 0.5
         or sharpen >= 0.5
+        or film_grain >= 0.5
     )
-    if not need_ycrcb:
-        return out
+    if need_ycrcb:
+        ycrcb = cv2.cvtColor(out, cv2.COLOR_BGR2YCrCb)
+        y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
 
-    ycrcb = cv2.cvtColor(out, cv2.COLOR_BGR2YCrCb)
-    y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
+        # 2. Optional Denoise (fast edge-preserving chroma + light luma denoise)
+        if denoise >= 0.5:
+            dn = float(np.clip(denoise, 0.0, 100.0)) / 100.0
+            h, w = y_ch.shape
+            # Chroma denoise at 1/2 res removes Sony indoor ISO color noise cleanly & fast
+            hw, hh = max(w // 2, 16), max(h // 2, 16)
+            k_c = 5 if dn > 0.45 else 3
+            cr_sm = cv2.medianBlur(cv2.resize(cr_ch, (hw, hh), interpolation=cv2.INTER_AREA), k_c)
+            cb_sm = cv2.medianBlur(cv2.resize(cb_ch, (hw, hh), interpolation=cv2.INTER_AREA), k_c)
+            cr_dn = cv2.resize(cr_sm, (w, h), interpolation=cv2.INTER_LINEAR)
+            cb_dn = cv2.resize(cb_sm, (w, h), interpolation=cv2.INTER_LINEAR)
+            cr_ch = cv2.addWeighted(cr_dn, min(0.85, 0.35 + dn * 0.50), cr_ch, 1.0 - min(0.85, 0.35 + dn * 0.50), 0)
+            cb_ch = cv2.addWeighted(cb_dn, min(0.85, 0.35 + dn * 0.50), cb_ch, 1.0 - min(0.85, 0.35 + dn * 0.50), 0)
+            # Preserve 100% of native 4K optical luma sharpness for denoise <= 50 (chroma-only);
+            # only apply light luma bilateral smoothing when denoise > 50 (extreme low-light ISO).
+            if denoise > 50.0:
+                dn_l = (denoise - 50.0) / 50.0
+                y_dn = cv2.bilateralFilter(y_ch, d=5, sigmaColor=10.0 + dn_l * 24.0, sigmaSpace=5.0)
+                luma_alpha = min(0.55, dn_l * 0.55)
+                y_ch = cv2.addWeighted(y_dn, luma_alpha, y_ch, 1.0 - luma_alpha, 0)
 
-    # 2. Optional Denoise (fast edge-preserving chroma + light luma denoise)
-    if denoise >= 0.5:
-        dn = float(np.clip(denoise, 0.0, 100.0)) / 100.0
-        h, w = y_ch.shape
-        # Chroma denoise at 1/2 res removes Sony indoor ISO color noise cleanly & fast
-        hw, hh = max(w // 2, 16), max(h // 2, 16)
-        k_c = 5 if dn > 0.45 else 3
-        cr_sm = cv2.medianBlur(cv2.resize(cr_ch, (hw, hh), interpolation=cv2.INTER_AREA), k_c)
-        cb_sm = cv2.medianBlur(cv2.resize(cb_ch, (hw, hh), interpolation=cv2.INTER_AREA), k_c)
-        cr_dn = cv2.resize(cr_sm, (w, h), interpolation=cv2.INTER_LINEAR)
-        cb_dn = cv2.resize(cb_sm, (w, h), interpolation=cv2.INTER_LINEAR)
-        cr_ch = cv2.addWeighted(cr_dn, min(0.85, 0.35 + dn * 0.50), cr_ch, 1.0 - min(0.85, 0.35 + dn * 0.50), 0)
-        cb_ch = cv2.addWeighted(cb_dn, min(0.85, 0.35 + dn * 0.50), cb_ch, 1.0 - min(0.85, 0.35 + dn * 0.50), 0)
-        # Preserve 100% of native 4K optical luma sharpness for denoise <= 50 (chroma-only);
-        # only apply light luma bilateral smoothing when denoise > 50 (extreme low-light ISO).
-        if denoise > 50.0:
-            dn_l = (denoise - 50.0) / 50.0
-            y_dn = cv2.bilateralFilter(y_ch, d=5, sigmaColor=10.0 + dn_l * 24.0, sigmaSpace=5.0)
-            luma_alpha = min(0.55, dn_l * 0.55)
-            y_ch = cv2.addWeighted(y_dn, luma_alpha, y_ch, 1.0 - luma_alpha, 0)
+        # 3. Single-pass cached LUTs for Brightness, Contrast, Highlights, Shadows & Saturation
+        need_tone_lut = (
+            abs(brightness) >= 0.5
+            or abs(contrast) >= 0.5
+            or abs(highlights) >= 0.5
+            or abs(shadows) >= 0.5
+        )
+        y_lut, c_lut = _get_cached_tone_luts(brightness, contrast, highlights, shadows, saturation)
+        if need_tone_lut:
+            y_ch = cv2.LUT(y_ch, y_lut)
+        if abs(saturation) >= 0.5:
+            cr_ch = cv2.LUT(cr_ch, c_lut)
+            cb_ch = cv2.LUT(cb_ch, c_lut)
 
-    # 3. Single-pass cached LUTs for Brightness, Contrast, Highlights, Shadows & Saturation
-    need_tone_lut = (
-        abs(brightness) >= 0.5
-        or abs(contrast) >= 0.5
-        or abs(highlights) >= 0.5
-        or abs(shadows) >= 0.5
-    )
-    y_lut, c_lut = _get_cached_tone_luts(brightness, contrast, highlights, shadows, saturation)
-    if need_tone_lut:
-        y_ch = cv2.LUT(y_ch, y_lut)
-    if abs(saturation) >= 0.5:
-        cr_ch = cv2.LUT(cr_ch, c_lut)
-        cb_ch = cv2.LUT(cb_ch, c_lut)
+        # 4. Clarity (midtone-weighted local micro-contrast via 1/4-res Gaussian halo, int16 SIMD)
+        if abs(clarity) >= 0.5:
+            cl = float(np.clip(clarity, -100.0, 100.0)) / 100.0
+            h, w = y_ch.shape
+            qw, qh = max(w // 4, 24), max(h // 4, 24)
+            y_small = cv2.resize(y_ch, (qw, qh), interpolation=cv2.INTER_AREA)
+            y_blur_small = cv2.GaussianBlur(y_small, (0, 0), sigmaX=5.0)
+            y_blur = cv2.resize(y_blur_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            # Fast int16 unsharp halo weighted by cached midtone LUT (zero float32 full-res arrays!)
+            gain_q8 = int(round(cl * 0.55 * 256.0))
+            detail = y_ch.astype(np.int16)
+            detail -= y_blur
+            # Midtone protection: full strength around Y=128, gentle roll-off at pure black/white
+            if "mid_w_lut" not in _PRESET_LUT_CACHE:
+                mx = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+                _PRESET_LUT_CACHE["mid_w_lut"] = np.clip(np.round(np.clip(4.0 * mx * (1.0 - mx), 0.18, 1.0) * 256.0), 1, 256).astype(np.int16)
+            mid_w = _PRESET_LUT_CACHE["mid_w_lut"][y_ch]
+            delta = (detail * mid_w) >> 8
+            delta = (delta * gain_q8) >> 8
+            out_y = y_ch.astype(np.int16)
+            out_y += delta
+            np.clip(out_y, 0, 255, out=out_y)
+            y_ch = out_y.astype(np.uint8)
 
-    # 4. Clarity (midtone-weighted local micro-contrast via 1/4-res Gaussian halo, int16 SIMD)
-    if abs(clarity) >= 0.5:
-        cl = float(np.clip(clarity, -100.0, 100.0)) / 100.0
-        h, w = y_ch.shape
-        qw, qh = max(w // 4, 24), max(h // 4, 24)
-        y_small = cv2.resize(y_ch, (qw, qh), interpolation=cv2.INTER_AREA)
-        y_blur_small = cv2.GaussianBlur(y_small, (0, 0), sigmaX=5.0)
-        y_blur = cv2.resize(y_blur_small, (w, h), interpolation=cv2.INTER_LINEAR)
-        # Fast int16 unsharp halo weighted by cached midtone LUT (zero float32 full-res arrays!)
-        gain_q8 = int(round(cl * 0.55 * 256.0))
-        detail = y_ch.astype(np.int16)
-        detail -= y_blur
-        # Midtone protection: full strength around Y=128, gentle roll-off at pure black/white
-        if "mid_w_lut" not in _PRESET_LUT_CACHE:
-            mx = np.linspace(0.0, 1.0, 256, dtype=np.float32)
-            _PRESET_LUT_CACHE["mid_w_lut"] = np.clip(np.round(np.clip(4.0 * mx * (1.0 - mx), 0.18, 1.0) * 256.0), 1, 256).astype(np.int16)
-        mid_w = _PRESET_LUT_CACHE["mid_w_lut"][y_ch]
-        delta = (detail * mid_w) >> 8
-        delta = (delta * gain_q8) >> 8
-        out_y = y_ch.astype(np.int16)
-        out_y += delta
-        np.clip(out_y, 0, 255, out=out_y)
-        y_ch = out_y.astype(np.uint8)
+        # 5. Optional subtle optical micro-sharpen on Y only (0..100 -> 0..0.40 unsharp amount, zero color fringing)
+        if sharpen >= 0.5:
+            sh_amt = float(np.clip(sharpen, 0.0, 100.0)) / 100.0 * 0.40
+            y_blur_sh = cv2.GaussianBlur(y_ch, (0, 0), sigmaX=0.85)
+            y_ch = cv2.addWeighted(y_ch, 1.0 + sh_amt, y_blur_sh, -sh_amt, 0)
 
-    # 5. Optional subtle optical micro-sharpen on Y only (0..100 -> 0..0.40 unsharp amount, zero color fringing)
-    if sharpen >= 0.5:
-        sh_amt = float(np.clip(sharpen, 0.0, 100.0)) / 100.0 * 0.40
-        y_blur_sh = cv2.GaussianBlur(y_ch, (0, 0), sigmaX=0.85)
-        y_ch = cv2.addWeighted(y_ch, 1.0 + sh_amt, y_blur_sh, -sh_amt, 0)
+        # 6. Optional organic 35mm luma-only film grain (runs after sharpen so grain stays silky, never oversharpened)
+        if film_grain >= 0.5:
+            y_ch = _apply_film_grain_y(y_ch, film_grain, frame_idx=frame_idx)
 
-    return cv2.cvtColor(cv2.merge([y_ch, cr_ch, cb_ch]), cv2.COLOR_YCrCb2BGR)
+        out = cv2.cvtColor(cv2.merge([y_ch, cr_ch, cb_ch]), cv2.COLOR_YCrCb2BGR)
+
+    # 7. Optional optical bloom (Pro-Mist feel) & subtle 35mm film halation
+    if bloom >= 0.5 or halation >= 0.5:
+        out = _apply_optical_bloom_halation(out, bloom_0_100=bloom, halation_0_100=halation)
+
+    # 8. Optional radial cinema vignette (darkens bright corners, pulls focus to speaker's face)
+    if vignette >= 0.5:
+        out = _apply_cinematic_vignette(out, strength_0_100=vignette, midpoint=vignette_midpoint)
+
+    return out
 
 
 def apply_color_grade(frame_bgr, grade_spec):
