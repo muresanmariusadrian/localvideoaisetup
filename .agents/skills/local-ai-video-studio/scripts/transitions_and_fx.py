@@ -1,7 +1,7 @@
 import os
 import numpy as np
 import cv2
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
 from studio_platform import (
     IS_WINDOWS,
     MODEL_CACHE_DIR,
@@ -52,6 +52,7 @@ PRO_TRANSITION_TYPES = [
     "luma_fade",
     "focus_rack",
     "zoom_in",
+    "bw_fade",
     "whip_pan_right",
     "whip_pan_left",
 ]
@@ -801,6 +802,294 @@ def apply_color_grade(frame_bgr, grade_spec):
         out = cv2.LUT(out, np.dstack([lut_b, lut_g, lut_r]))
 
     return out
+
+
+# ==============================================================================
+# CINEMA BLACK & WHITE COLOR FADE ENGINE
+# ==============================================================================
+
+_BW_STYLE_LUT_CACHE = {}
+BW_STYLES = ("cinema", "neutral", "noir", "silver", "sepia")
+
+
+def _get_cached_bw_lut(bw_style="cinema", contrast=0.0):
+    """Builds and caches a 1D grayscale LUT (and optional 3-channel BGR tint LUT) for cinema B&W fades."""
+    style = str(bw_style or "cinema").strip().lower()
+    if style not in BW_STYLES:
+        style = "cinema"
+    c_extra = float(np.clip(float(contrast or 0.0), -50.0, 50.0))
+    key = (style, round(c_extra, 1))
+    cached = _BW_STYLE_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if len(_BW_STYLE_LUT_CACHE) > 64:
+        _BW_STYLE_LUT_CACHE.clear()
+
+    if style == "neutral":
+        gamma, lift, gain, base_c = 1.00, 0.00, 1.00, 1.00
+    elif style == "noir":
+        gamma, lift, gain, base_c = 0.96, 0.01, 1.04, 1.28
+    elif style == "silver":
+        gamma, lift, gain, base_c = 1.01, 0.015, 1.01, 1.12
+    elif style == "sepia":
+        gamma, lift, gain, base_c = 1.02, 0.02, 1.00, 1.08
+    else:  # "cinema" default: rich photographic monochrome with clean blacks & highlights
+        gamma, lift, gain, base_c = 0.99, 0.01, 1.02, 1.10
+
+    eff_c = float(np.clip(base_c + (c_extra / 100.0) * 0.65, 0.55, 1.85))
+    y_lut = _build_channel_lut(gamma=gamma, lift=lift, gain=gain, contrast=eff_c)
+
+    tint_lut = None
+    if style == "silver":
+        # Subtle warm silver-gelatin darkroom paper tone
+        tint_lut = np.dstack([
+            _build_channel_lut(gamma=0.98, gain=0.96),
+            _build_channel_lut(gamma=1.00, gain=0.99),
+            _build_channel_lut(gamma=1.02, gain=1.03),
+        ])
+    elif style == "sepia":
+        # Modern understated editorial sepia
+        tint_lut = np.dstack([
+            _build_channel_lut(gamma=0.92, gain=0.80),
+            _build_channel_lut(gamma=0.99, gain=0.94),
+            _build_channel_lut(gamma=1.04, gain=1.08),
+        ])
+
+    res = (y_lut, tint_lut)
+    _BW_STYLE_LUT_CACHE[key] = res
+    return res
+
+
+def _render_bw_frame(frame_bgr, bw_style="cinema", contrast=0.0):
+    """Converts a BGR frame to styled cinema monochrome using fast OpenCV SIMD LUTs."""
+    y_lut, tint_lut = _get_cached_bw_lut(bw_style=bw_style, contrast=contrast)
+    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    gray = cv2.LUT(gray, y_lut)
+    bw_bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    if tint_lut is not None:
+        bw_bgr = cv2.LUT(bw_bgr, tint_lut)
+    return bw_bgr
+
+
+def apply_bw_blend(frame_bgr, amount, bw_style="cinema", contrast=0.0, vignette=0.0):
+    """Smoothly blends `frame_bgr` toward styled B&W by `amount` in [0.0, 1.0]."""
+    amt = float(np.clip(float(amount or 0.0), 0.0, 1.0))
+    if amt <= 0.002:
+        return frame_bgr
+    bw_bgr = _render_bw_frame(frame_bgr, bw_style=bw_style, contrast=contrast)
+    out = bw_bgr if amt >= 0.998 else cv2.addWeighted(frame_bgr, 1.0 - amt, bw_bgr, amt, 0)
+    vig = float(vignette or 0.0)
+    if vig > 0.5:
+        out = _apply_cinematic_vignette(out, strength_0_100=vig * amt)
+    return out
+
+
+def parse_bw_fade_config(bw_fade_cfg):
+    """Normalizes a per-clip or timeline B&W fade spec (bool, string shorthand, or dict)."""
+    if not bw_fade_cfg:
+        return None
+    if isinstance(bw_fade_cfg, bool):
+        return {"mode": "color_to_bw", "bw_style": "cinema", "intensity": 1.0}
+    if isinstance(bw_fade_cfg, str):
+        s = bw_fade_cfg.strip().lower()
+        if not s or s in ("none", "off", "false"):
+            return None
+        alias = {
+            "to_bw": "color_to_bw",
+            "color_to_bw": "color_to_bw",
+            "fade_to_bw": "color_to_bw",
+            "from_bw": "bw_to_color",
+            "bw_to_color": "bw_to_color",
+            "fade_from_bw": "bw_to_color",
+            "in_out": "to_bw_and_back",
+            "to_bw_and_back": "to_bw_and_back",
+            "pulse": "to_bw_and_back",
+            "flashback": "to_bw_and_back",
+            "full": "full",
+            "bw": "full",
+        }
+        return {"mode": alias.get(s, "color_to_bw"), "bw_style": "cinema", "intensity": 1.0}
+    if isinstance(bw_fade_cfg, dict):
+        cfg = dict(bw_fade_cfg)
+        raw_mode = str(cfg.get("mode", "color_to_bw") or "color_to_bw").strip().lower()
+        alias = {
+            "to_bw": "color_to_bw",
+            "color_to_bw": "color_to_bw",
+            "fade_to_bw": "color_to_bw",
+            "from_bw": "bw_to_color",
+            "bw_to_color": "bw_to_color",
+            "fade_from_bw": "bw_to_color",
+            "in_out": "to_bw_and_back",
+            "to_bw_and_back": "to_bw_and_back",
+            "pulse": "to_bw_and_back",
+            "flashback": "to_bw_and_back",
+            "full": "full",
+            "bw": "full",
+        }
+        cfg["mode"] = alias.get(raw_mode, "color_to_bw")
+        cfg.setdefault("bw_style", "cinema")
+        cfg.setdefault("intensity", 1.0)
+        return cfg
+    return None
+
+
+def apply_clip_bw_fade(frame_bgr, frame_idx, total_frames, fps, bw_fade_cfg):
+    """Applies a per-clip smooth S-curve B&W color fade (`color_to_bw`, `bw_to_color`, `to_bw_and_back`, `full`)."""
+    cfg = parse_bw_fade_config(bw_fade_cfg)
+    if not cfg:
+        return frame_bgr
+    fps_f = max(float(fps or 25.0), 1.0)
+    clip_dur = max(float(total_frames) / fps_f, 0.04)
+    t_local = float(frame_idx) / fps_f
+    mode = cfg["mode"]
+    intensity = float(np.clip(float(cfg.get("intensity", 1.0)), 0.0, 1.0))
+    bw_style = cfg.get("bw_style", "cinema")
+    contrast = float(cfg.get("contrast", 0.0) or 0.0)
+    vignette = float(cfg.get("vignette", 0.0) or 0.0)
+
+    if mode == "full":
+        amt = intensity
+    elif mode == "color_to_bw":
+        # Fade color -> B&W over the last `fade_sec` (or entire clip if not specified and short)
+        fade_s = float(cfg.get("fade_in_sec", cfg.get("duration_sec", min(0.85, clip_dur))) or min(0.85, clip_dur))
+        fade_s = max(min(fade_s, clip_dur), 0.04)
+        start_at = float(cfg.get("start_sec", max(0.0, clip_dur - fade_s)))
+        if t_local <= start_at:
+            amt = 0.0
+        else:
+            amt = intensity * float(smootherstep((t_local - start_at) / fade_s))
+    elif mode == "bw_to_color":
+        # Start in B&W and bloom smoothly into color over `fade_out_sec`
+        fade_s = float(cfg.get("fade_out_sec", cfg.get("duration_sec", min(0.85, clip_dur))) or min(0.85, clip_dur))
+        fade_s = max(min(fade_s, clip_dur), 0.04)
+        if t_local >= fade_s:
+            amt = 0.0
+        else:
+            amt = intensity * (1.0 - float(smootherstep(t_local / fade_s)))
+    else:  # "to_bw_and_back"
+        fi = float(cfg.get("fade_in_sec", min(0.55, clip_dur * 0.30)) or min(0.55, clip_dur * 0.30))
+        fo = float(cfg.get("fade_out_sec", min(0.55, clip_dur * 0.30)) or min(0.55, clip_dur * 0.30))
+        fi = max(min(fi, clip_dur * 0.48), 0.04)
+        fo = max(min(fo, clip_dur * 0.48), 0.04)
+        if t_local < fi:
+            amt = intensity * float(smootherstep(t_local / fi))
+        elif t_local > (clip_dur - fo):
+            amt = intensity * float(smootherstep(max(clip_dur - t_local, 0.0) / fo))
+        else:
+            amt = intensity
+
+    return apply_bw_blend(frame_bgr, amt, bw_style=bw_style, contrast=contrast, vignette=vignette)
+
+
+def apply_color_fades(frame_bgr, t_sec, color_fades):
+    """Applies timed timeline-level B&W color fade moments (`color_fades[]`) at timestamp `t_sec`.
+
+    Supported modes per entry:
+      - `color_to_bw` (alias `to_bw`): fades smoothly from color to B&W starting at `start_sec`.
+        If `end_sec` is omitted (or `hold_after: true`), stays B&W after reaching peak.
+        If `fade_out_sec > 0` and `end_sec` is set, fades back to color before `end_sec`.
+      - `bw_to_color` (alias `from_bw`): starts in B&W at `start_sec` (and before if `hold_before: true`)
+        and smoothly blooms back to full color by `end_sec`.
+      - `to_bw_and_back` (aliases `pulse`, `flashback`): fades color -> B&W over `fade_in_sec`,
+        holds B&W in the middle, and fades B&W -> color over `fade_out_sec` before `end_sec`.
+    """
+    if not color_fades:
+        return frame_bgr
+
+    best_amt = 0.0
+    best_cfg = None
+
+    for raw_cf in color_fades:
+        if not isinstance(raw_cf, dict):
+            continue
+        cfg = parse_bw_fade_config(raw_cf)
+        if not cfg:
+            continue
+        s0 = float(cfg.get("start_sec", 0.0) or 0.0)
+        end_raw = cfg.get("end_sec", None)
+        s1 = float(end_raw) if end_raw is not None else None
+        mode = cfg["mode"]
+        intensity = float(np.clip(float(cfg.get("intensity", 1.0)), 0.0, 1.0))
+        if intensity <= 0.002:
+            continue
+
+        amt = 0.0
+        if mode == "full":
+            if t_sec >= s0 and (s1 is None or t_sec <= s1):
+                amt = intensity
+        elif mode == "color_to_bw":
+            fo_raw = cfg.get("fade_out_sec", 0.0)
+            fo = max(0.0, float(fo_raw or 0.0))
+            hold_after = bool(cfg.get("hold_after", fo <= 0.0))
+            fi_raw = cfg.get("fade_in_sec", cfg.get("duration_sec", None))
+            if fi_raw is not None:
+                fi = max(float(fi_raw), 0.04)
+            elif s1 is not None and s1 > s0:
+                fi = max(s1 - s0, 0.04) if fo <= 0.0 else max(min(0.65, (s1 - s0) * 0.35), 0.04)
+            else:
+                fi = 0.80
+
+            if t_sec < s0:
+                amt = 0.0
+            elif s1 is not None and t_sec > s1:
+                amt = intensity if (hold_after and fo <= 0.0) else 0.0
+            else:
+                in_p = float(smootherstep((t_sec - s0) / fi))
+                if s1 is not None and fo > 0.0 and t_sec > (s1 - fo):
+                    out_p = float(smootherstep(max(s1 - t_sec, 0.0) / fo))
+                    amt = intensity * min(in_p, out_p)
+                else:
+                    amt = intensity * in_p
+        elif mode == "bw_to_color":
+            hold_before = bool(cfg.get("hold_before", False))
+            fo_raw = cfg.get("fade_out_sec", cfg.get("duration_sec", None))
+            if s1 is not None and s1 > s0:
+                fade_end = s1
+                fo = max(float(fo_raw) if fo_raw is not None else (s1 - s0), 0.04)
+            else:
+                fo = max(float(fo_raw) if fo_raw is not None else 0.80, 0.04)
+                fade_end = s0 + fo
+            fade_start = max(s0, fade_end - fo)
+
+            if t_sec < s0:
+                amt = intensity if hold_before else 0.0
+            elif t_sec <= fade_start:
+                amt = intensity
+            elif t_sec >= fade_end:
+                amt = 0.0
+            else:
+                amt = intensity * (1.0 - float(smootherstep((t_sec - fade_start) / max(fade_end - fade_start, 0.04))))
+        else:  # "to_bw_and_back"
+            if s1 is None or s1 <= s0:
+                continue
+            if t_sec < s0 or t_sec > s1:
+                continue
+            dur = s1 - s0
+            fi = float(cfg.get("fade_in_sec", min(0.55, dur * 0.30)) or min(0.55, dur * 0.30))
+            fo = float(cfg.get("fade_out_sec", min(0.55, dur * 0.30)) or min(0.55, dur * 0.30))
+            fi = max(min(fi, dur * 0.48), 0.04)
+            fo = max(min(fo, dur * 0.48), 0.04)
+            if t_sec < s0 + fi:
+                amt = intensity * float(smootherstep((t_sec - s0) / fi))
+            elif t_sec > s1 - fo:
+                amt = intensity * float(smootherstep(max(s1 - t_sec, 0.0) / fo))
+            else:
+                amt = intensity
+
+        if amt > best_amt:
+            best_amt = amt
+            best_cfg = cfg
+
+    if best_cfg is None or best_amt <= 0.002:
+        return frame_bgr
+
+    return apply_bw_blend(
+        frame_bgr,
+        best_amt,
+        bw_style=best_cfg.get("bw_style", "cinema"),
+        contrast=float(best_cfg.get("contrast", 0.0) or 0.0),
+        vignette=float(best_cfg.get("vignette", 0.0) or 0.0),
+    )
 
 
 # ==============================================================================
@@ -1662,47 +1951,442 @@ def build_speed_ramp_mapping(src_frames, src_fps, target_fps, speed_ramp_cfg):
     return mapping
 
 
-def build_image_overlay_plate(w, h, image_path, y_pct=10.0, width_pct=82.0, corner_radius=20):
-    """Renders and caches a floating rounded image card (bgr, alpha_f32) with soft drop shadow."""
+PICTURE_LAYOUT_PRESETS = {
+    "top_card": {
+        "x_pct": 50.0,
+        "y_pct": 24.0,
+        "width_pct": 78.0,
+        "max_height_pct": 38.0,
+        "corner_radius": 24,
+        "frame_style": "card",
+        "animation": "pop_in",
+    },
+    "center_showcase": {
+        "x_pct": 50.0,
+        "y_pct": 46.0,
+        "width_pct": 84.0,
+        "max_height_pct": 56.0,
+        "corner_radius": 24,
+        "frame_style": "border",
+        "border_px": 6,
+        "border_color": "#FFFFFF",
+        "dim_background": 0.35,
+        "animation": "pop_in",
+    },
+    "pip_top_right": {
+        "x_pct": 73.0,
+        "y_pct": 20.0,
+        "width_pct": 42.0,
+        "max_height_pct": 28.0,
+        "corner_radius": 20,
+        "frame_style": "border",
+        "border_px": 4,
+        "border_color": "#FFFFFF",
+        "animation": "pop_in",
+    },
+    "pip_top_left": {
+        "x_pct": 27.0,
+        "y_pct": 20.0,
+        "width_pct": 42.0,
+        "max_height_pct": 28.0,
+        "corner_radius": 20,
+        "frame_style": "border",
+        "border_px": 4,
+        "border_color": "#FFFFFF",
+        "animation": "pop_in",
+    },
+    "pip_bottom_right": {
+        "x_pct": 73.0,
+        "y_pct": 76.0,
+        "width_pct": 42.0,
+        "max_height_pct": 28.0,
+        "corner_radius": 20,
+        "frame_style": "border",
+        "border_px": 4,
+        "border_color": "#FFFFFF",
+        "animation": "pop_in",
+    },
+    "pip_bottom_left": {
+        "x_pct": 27.0,
+        "y_pct": 76.0,
+        "width_pct": 42.0,
+        "max_height_pct": 28.0,
+        "corner_radius": 20,
+        "frame_style": "border",
+        "border_px": 4,
+        "border_color": "#FFFFFF",
+        "animation": "pop_in",
+    },
+    "split_top": {
+        "x_pct": 50.0,
+        "y_pct": 25.0,
+        "width_pct": 100.0,
+        "max_height_pct": 46.0,
+        "corner_radius": 0,
+        "fit_mode": "cover",
+        "frame_style": "clean",
+        "shadow": False,
+        "animation": "slide_down",
+    },
+    "polaroid": {
+        "x_pct": 50.0,
+        "y_pct": 34.0,
+        "width_pct": 68.0,
+        "max_height_pct": 48.0,
+        "corner_radius": 8,
+        "frame_style": "polaroid",
+        "tilt_deg": -2.5,
+        "animation": "pop_in",
+    },
+    "fullscreen": {
+        "x_pct": 50.0,
+        "y_pct": 50.0,
+        "width_pct": 94.0,
+        "max_height_pct": 82.0,
+        "corner_radius": 18,
+        "frame_style": "card",
+        "dim_background": 0.55,
+        "animation": "fade",
+    },
+}
+
+
+def _parse_aspect_ratio_val(ar_spec):
+    """Parses aspect ratio string like '4:5', '16:9', '1:1' or float into width/height float."""
+    if ar_spec is None:
+        return None
+    if isinstance(ar_spec, (int, float)):
+        val = float(ar_spec)
+        return val if val > 0.1 else None
+    s = str(ar_spec).strip()
+    if not s:
+        return None
+    if ":" in s:
+        parts = s.split(":", 1)
+        try:
+            a, b = float(parts[0]), float(parts[1])
+            if a > 0 and b > 0:
+                return a / b
+        except ValueError:
+            return None
+    try:
+        val = float(s)
+        return val if val > 0.1 else None
+    except ValueError:
+        return None
+
+
+def _safe_alpha_composite(dst_im, src_im, x, y):
+    """Safely alpha-composites `src_im` onto `dst_im` at (x, y) even if x/y are negative or overflow bounds."""
+    dw, dh = dst_im.size
+    sw, sh = src_im.size
+    src_x0 = max(0, -x)
+    src_y0 = max(0, -y)
+    dst_x0 = max(0, x)
+    dst_y0 = max(0, y)
+    copy_w = min(sw - src_x0, dw - dst_x0)
+    copy_h = min(sh - src_y0, dh - dst_y0)
+    if copy_w <= 0 or copy_h <= 0:
+        return
+    if src_x0 == 0 and src_y0 == 0 and copy_w == sw and copy_h == sh:
+        dst_im.alpha_composite(src_im, (dst_x0, dst_y0))
+    else:
+        patch = src_im.crop((src_x0, src_y0, src_x0 + copy_w, src_y0 + copy_h))
+        dst_im.alpha_composite(patch, (dst_x0, dst_y0))
+
+
+def _fit_caption_font(draw, text, max_w, base_px, family="segoe"):
+    """Loads a studio font sized down if needed so `text` fits cleanly within `max_w` pixels."""
+    px = max(int(base_px), 12)
+    font = _load_studio_font(px, bold=False, family=family)
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw = bbox[2] - bbox[0]
+    while tw > max_w and px > 12:
+        px = max(12, int(px * (max_w / float(max(tw, 1))) * 0.95))
+        font = _load_studio_font(px, bold=False, family=family)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        if px == 12:
+            break
+    return font, bbox
+
+
+def _open_image_rgba_exif(image_path):
+    """Opens an image via Pillow with EXIF orientation auto-corrected and returns RGBA Image."""
+    with Image.open(image_path) as im:
+        im = ImageOps.exif_transpose(im)
+        return im.convert("RGBA")
+
+
+def render_photo_clip_base_frame(image_path, target_w, target_h, fit_mode="smart_crop", focus_xy=None):
+    """Renders an EXIF-corrected still photo into a (target_h, target_w, 3) uint8 BGR frame
+    using 'smart_crop' (cover), 'blur_pad' (cinema blurred backdrop), or 'contain' (dark matte)."""
+    rgba = _open_image_rgba_exif(image_path)
+    rgb = np.array(rgba.convert("RGB"))
+    src_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    sh, sw = src_bgr.shape[:2]
+    mode = str(fit_mode or "smart_crop").strip().lower()
+
+    if mode == "smart_crop":
+        scale = max(target_w / float(max(sw, 1)), target_h / float(max(sh, 1)))
+        rw = max(target_w, int(round(sw * scale)))
+        rh = max(target_h, int(round(sh * scale)))
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
+        resized = cv2.resize(src_bgr, (rw, rh), interpolation=interp)
+        if focus_xy and isinstance(focus_xy, (list, tuple)) and len(focus_xy) == 2:
+            fx, fy = float(focus_xy[0]), float(focus_xy[1])
+        else:
+            fx, fy = detect_face_center_norm(src_bgr, fallback_xy=(0.5, 0.45))
+        cx = int(round(np.clip(fx, 0.0, 1.0) * rw))
+        cy = int(round(np.clip(fy, 0.0, 1.0) * rh))
+        x0 = max(0, min(rw - target_w, cx - target_w // 2))
+        y0 = max(0, min(rh - target_h, cy - target_h // 2))
+        return np.ascontiguousarray(resized[y0:y0 + target_h, x0:x0 + target_w])
+
+    # 'blur_pad' or 'contain'
+    scale = min(target_w / float(max(sw, 1)), target_h / float(max(sh, 1)))
+    fw = max(2, min(target_w, int(round(sw * scale))))
+    fh = max(2, min(target_h, int(round(sh * scale))))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LANCZOS4
+    fg = cv2.resize(src_bgr, (fw, fh), interpolation=interp)
+
+    if mode == "blur_pad":
+        bg_scale = max(target_w / float(max(sw, 1)), target_h / float(max(sh, 1)))
+        bw = max(target_w, int(round(sw * bg_scale)))
+        bh = max(target_h, int(round(sh * bg_scale)))
+        bg = cv2.resize(src_bgr, (bw, bh), interpolation=cv2.INTER_AREA)
+        bx0 = (bw - target_w) // 2
+        by0 = (bh - target_h) // 2
+        bg = bg[by0:by0 + target_h, bx0:bx0 + target_w]
+        bg_small = cv2.resize(bg, (max(target_w // 8, 32), max(target_h // 8, 32)), interpolation=cv2.INTER_AREA)
+        bg_small = cv2.GaussianBlur(bg_small, (0, 0), sigmaX=9.0)
+        canvas = cv2.resize(bg_small, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        canvas = cv2.convertScaleAbs(canvas, alpha=0.58, beta=0)
+    else:
+        canvas = np.full((target_h, target_w, 3), 14, dtype=np.uint8)
+
+    ox = (target_w - fw) // 2
+    oy = (target_h - fh) // 2
+    canvas[oy:oy + fh, ox:ox + fw] = fg
+    return canvas
+
+
+def build_image_overlay_plate(
+    w,
+    h,
+    image_path,
+    y_pct=10.0,
+    width_pct=82.0,
+    corner_radius=20,
+    x_pct=50.0,
+    max_height_pct=None,
+    fit_mode="contain",
+    aspect_ratio=None,
+    frame_style="card",
+    border_px=0,
+    border_color="#FFFFFF",
+    tilt_deg=0.0,
+    caption=None,
+    caption_font=None,
+    caption_color=None,
+    shadow=True,
+):
+    """Renders and caches a floating picture overlay plate (bgr, alpha_f32) with EXIF auto-orientation,
+    smart aspect/height bounding, optional frame styles ('card', 'clean', 'border', 'polaroid', 'glass'),
+    optional tilt rotation, optional caption, and soft drop shadow."""
     if not image_path or not os.path.exists(image_path):
         return None
-    yp = float(np.clip(float(y_pct if y_pct is not None else 10.0), 4.0, 92.0))
-    wp = float(np.clip(float(width_pct if width_pct is not None else 82.0), 15.0, 96.0))
+
+    xp = float(np.clip(float(x_pct if x_pct is not None else 50.0), 4.0, 96.0))
+    yp = float(np.clip(float(y_pct if y_pct is not None else 10.0), 4.0, 96.0))
+    wp = float(np.clip(float(width_pct if width_pct is not None else 82.0), 10.0, 100.0))
+    mhp = float(np.clip(float(max_height_pct), 10.0, 100.0)) if max_height_pct is not None else None
     cr = int(max(0, corner_radius))
-    cache_key = ("img_ov", w, h, os.path.abspath(image_path), round(yp, 2), round(wp, 2), cr)
+    fmode = str(fit_mode or "contain").strip().lower()
+    ar_val = _parse_aspect_ratio_val(aspect_ratio)
+    fstyle = str(frame_style or "card").strip().lower()
+    bpx = int(max(0, border_px or 0))
+    bcol = str(border_color or "#FFFFFF").strip()
+    tilt = float(np.clip(float(tilt_deg or 0.0), -35.0, 35.0))
+    cap_txt = _sanitize_font_text(caption) if caption else ""
+    use_shadow = bool(shadow)
+    mtime = int(os.path.getmtime(image_path))
+
+    cache_key = (
+        "img_ov_v2", w, h, os.path.abspath(image_path), mtime,
+        round(xp, 2), round(yp, 2), round(wp, 2),
+        round(mhp, 2) if mhp is not None else None,
+        cr, fmode, round(ar_val, 4) if ar_val else None,
+        fstyle, bpx, bcol, round(tilt, 2), cap_txt, caption_font, caption_color, use_shadow,
+    )
     if cache_key in _SUBTITLE_PLATE_CACHE:
         return _SUBTITLE_PLATE_CACHE[cache_key]
+    if len(_SUBTITLE_PLATE_CACHE) > 96:
+        _SUBTITLE_PLATE_CACHE.clear()
 
-    src_im = Image.open(image_path).convert("RGBA")
-    card_w = max(int(round(w * (wp / 100.0))), 64)
-    card_h = max(int(round(src_im.height * (card_w / float(max(src_im.width, 1))))), 32)
-    card_im = src_im.resize((card_w, card_h), Image.Resampling.LANCZOS)
+    src_im = _open_image_rgba_exif(image_path)
+    src_w, src_h = max(src_im.width, 1), max(src_im.height, 1)
+
+    # Target box dimensions
+    box_w = max(int(round(w * (wp / 100.0))), 64)
+    max_h_px = max(int(round(h * (mhp / 100.0))), 48) if mhp is not None else None
+
+    if ar_val is not None:
+        # Center-crop source to requested aspect ratio
+        cur_ar = src_w / float(src_h)
+        if cur_ar > ar_val:
+            new_w = max(1, int(round(src_h * ar_val)))
+            left = (src_w - new_w) // 2
+            src_im = src_im.crop((left, 0, left + new_w, src_h))
+        elif cur_ar < ar_val:
+            new_h = max(1, int(round(src_w / ar_val)))
+            top = (src_h - new_h) // 2
+            src_im = src_im.crop((0, top, src_w, top + new_h))
+        src_w, src_h = max(src_im.width, 1), max(src_im.height, 1)
+
+    if fmode == "cover" and max_h_px is not None:
+        card_w = box_w
+        card_h = max_h_px
+        scale = max(card_w / float(src_w), card_h / float(src_h))
+        rw = max(card_w, int(round(src_w * scale)))
+        rh = max(card_h, int(round(src_h * scale)))
+        tmp = src_im.resize((rw, rh), Image.Resampling.LANCZOS)
+        left = (rw - card_w) // 2
+        top = (rh - card_h) // 2
+        card_im = tmp.crop((left, top, left + card_w, top + card_h))
+    else:
+        card_w = box_w
+        card_h = max(int(round(src_h * (card_w / float(src_w)))), 32)
+        if max_h_px is not None and card_h > max_h_px:
+            card_h = max_h_px
+            card_w = max(int(round(src_w * (card_h / float(src_h)))), 48)
+        card_im = src_im.resize((card_w, card_h), Image.Resampling.LANCZOS)
 
     # Rounded corner mask (when cr == 0, preserve source PNG RGBA transparency for shaped banners/stickers)
     if cr > 0:
         mask = Image.new("L", (card_w, card_h), 0)
         mdraw = ImageDraw.Draw(mask)
-        mdraw.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=cr, fill=255)
-        card_im.putalpha(mask)
+        mdraw.rounded_rectangle([0, 0, card_w - 1, card_h - 1], radius=min(cr, card_w // 2, card_h // 2), fill=255)
+        existing_a = card_im.split()[3]
+        # Combine with existing alpha so transparent PNGs with rounded corners stay clean
+        comb_a = Image.fromarray(
+            np.minimum(np.array(existing_a, dtype=np.uint8), np.array(mask, dtype=np.uint8))
+        )
+        card_im.putalpha(comb_a)
 
-    # Full-frame RGBA canvas with soft drop shadow
-    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    x0 = (w - card_w) // 2
-    y0 = int(round(h * (yp / 100.0))) - card_h // 2
-    y0 = max(16, min(h - card_h - 16, y0))
-
-    shadow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    if cr > 0:
-        sdraw = ImageDraw.Draw(shadow_layer)
-        sdraw.rounded_rectangle([x0, y0 + 10, x0 + card_w - 1, y0 + card_h + 9], radius=cr, fill=(0, 0, 0, 155))
+    # Apply framing styles (polaroid, border, glass) and optional caption
+    scale_ref = min(w, h) / 1080.0
+    if fstyle == "polaroid":
+        pad_side = max(int(round(20 * scale_ref)), 10)
+        pad_top = max(int(round(20 * scale_ref)), 10)
+        pad_bot = max(int(round((78 if cap_txt else 56) * scale_ref)), 28)
+        pw = card_w + pad_side * 2
+        ph = card_h + pad_top + pad_bot
+        frame_im = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        fdraw = ImageDraw.Draw(frame_im)
+        paper_rgba = _parse_hex_rgba(bcol if bcol != "#FFFFFF" else "#FAF8F4", fallback=(250, 248, 244, 255))
+        outer_cr = max(cr, 6)
+        fdraw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=outer_cr, fill=paper_rgba)
+        frame_im.alpha_composite(card_im, (pad_side, pad_top))
+        if cap_txt:
+            cap_px = max(int(round(28 * scale_ref)), 14)
+            cfont, bbox = _fit_caption_font(fdraw, cap_txt, max(pw - pad_side * 2, 40), cap_px, family=caption_font or "georgia")
+            c_rgba = _parse_hex_rgba(caption_color or "#242424", fallback=(36, 36, 36, 255))
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            tx = (pw - tw) // 2
+            ty = pad_top + card_h + max((pad_bot - th) // 2 - 2, 4)
+            fdraw.text((tx, ty), cap_txt, font=cfont, fill=c_rgba)
+        card_im = frame_im
+        card_w, card_h = pw, ph
+        cr = outer_cr
+    elif fstyle == "glass":
+        pad = max(int(round(14 * scale_ref)), 8)
+        cap_extra = max(int(round(44 * scale_ref)), 24) if cap_txt else 0
+        pw = card_w + pad * 2
+        ph = card_h + pad * 2 + cap_extra
+        frame_im = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        fdraw = ImageDraw.Draw(frame_im)
+        outer_cr = max(cr + pad // 2, 16)
+        fdraw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=outer_cr, fill=(18, 20, 24, 175), outline=(255, 255, 255, 70), width=2)
+        frame_im.alpha_composite(card_im, (pad, pad))
+        if cap_txt:
+            cap_px = max(int(round(26 * scale_ref)), 14)
+            cfont, bbox = _fit_caption_font(fdraw, cap_txt, max(pw - pad * 2 - 8, 40), cap_px, family=caption_font or "segoe")
+            c_rgba = _parse_hex_rgba(caption_color or "#FAF9F6", fallback=(250, 249, 246, 255))
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            tx = (pw - tw) // 2
+            ty = pad + card_h + max((cap_extra + pad - th) // 2 - 2, 4)
+            fdraw.text((tx, ty), cap_txt, font=cfont, fill=c_rgba)
+        card_im = frame_im
+        card_w, card_h = pw, ph
+        cr = outer_cr
     else:
-        src_a = card_im.split()[3].point(lambda p: int(p * 0.55))
-        sh_patch = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
-        sh_patch.paste((0, 0, 0, 255), (0, 0), src_a)
-        shadow_layer.alpha_composite(sh_patch, (x0, y0 + 8))
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
-    canvas = Image.alpha_composite(canvas, shadow_layer)
-    canvas.alpha_composite(card_im, (x0, y0))
+        if fstyle == "border" and bpx == 0:
+            bpx = max(int(round(5 * scale_ref)), 3)
+        if bpx > 0:
+            pw = card_w + bpx * 2
+            ph = card_h + bpx * 2
+            frame_im = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+            fdraw = ImageDraw.Draw(frame_im)
+            b_rgba = _parse_hex_rgba(bcol, fallback=(255, 255, 255, 255))
+            outer_cr = (cr + bpx) if cr > 0 else 0
+            if outer_cr > 0:
+                fdraw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=outer_cr, fill=b_rgba)
+            else:
+                fdraw.rectangle([0, 0, pw - 1, ph - 1], fill=b_rgba)
+            frame_im.alpha_composite(card_im, (bpx, bpx))
+            card_im = frame_im
+            card_w, card_h = pw, ph
+            cr = outer_cr
+        if cap_txt:
+            # Clean translucent dark caption pill anchored at bottom of card
+            cap_px = max(int(round(24 * scale_ref)), 14)
+            tmp_draw = ImageDraw.Draw(card_im)
+            px_pad = max(int(round(18 * scale_ref)), 10)
+            py_pad = max(int(round(8 * scale_ref)), 5)
+            cfont, bbox = _fit_caption_font(tmp_draw, cap_txt, max(card_w - px_pad * 2 - 24, 40), cap_px, family=caption_font or "segoe")
+            c_rgba = _parse_hex_rgba(caption_color or "#FFFFFF", fallback=(255, 255, 255, 255))
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            pill_w = min(card_w - 16, tw + px_pad * 2)
+            pill_h = th + py_pad * 2
+            px0 = (card_w - pill_w) // 2
+            py0 = max(8, card_h - pill_h - max(int(round(14 * scale_ref)), 8))
+            pill_ov = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+            pdraw = ImageDraw.Draw(pill_ov)
+            pdraw.rounded_rectangle([px0, py0, px0 + pill_w, py0 + pill_h], radius=pill_h // 2, fill=(14, 14, 16, 185))
+            pdraw.text((px0 + (pill_w - tw) // 2, py0 + py_pad - 2), cap_txt, font=cfont, fill=c_rgba)
+            card_im = Image.alpha_composite(card_im, pill_ov)
+
+    # Optional subtle editorial tilt rotation
+    if abs(tilt) > 0.1:
+        card_im = card_im.rotate(-tilt, resample=Image.Resampling.BICUBIC, expand=True)
+        card_w, card_h = card_im.size
+
+    # Full-frame RGBA canvas with optional soft drop shadow
+    canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    margin_x = 0 if wp >= 99.5 else 16
+    margin_y = 0 if (mhp is not None and mhp >= 99.5) else 16
+    x0 = int(round(w * (xp / 100.0))) - card_w // 2
+    y0 = int(round(h * (yp / 100.0))) - card_h // 2
+    if card_w <= w - 2 * margin_x:
+        x0 = max(margin_x, min(w - card_w - margin_x, x0))
+    if card_h <= h - 2 * margin_y:
+        y0 = max(margin_y, min(h - card_h - margin_y, y0))
+
+    if use_shadow and fstyle != "clean":
+        shadow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        if cr > 0 and abs(tilt) <= 0.1 and fstyle == "card" and x0 >= 0 and y0 >= 0:
+            sdraw = ImageDraw.Draw(shadow_layer)
+            sdraw.rounded_rectangle([x0, y0 + 10, x0 + card_w - 1, y0 + card_h + 9], radius=cr, fill=(0, 0, 0, 155))
+        else:
+            src_a = card_im.split()[3].point(lambda p: int(p * 0.55))
+            sh_patch = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+            sh_patch.paste((0, 0, 0, 255), (0, 0), src_a)
+            _safe_alpha_composite(shadow_layer, sh_patch, x0, y0 + 9)
+        shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=14))
+        canvas = Image.alpha_composite(canvas, shadow_layer)
+
+    _safe_alpha_composite(canvas, card_im, x0, y0)
 
     arr = np.array(canvas)
     bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR)
@@ -1710,6 +2394,150 @@ def build_image_overlay_plate(w, h, image_path, y_pct=10.0, width_pct=82.0, corn
     plate = (bgr, alpha)
     _SUBTITLE_PLATE_CACHE[cache_key] = plate
     return plate
+
+
+def composite_pictures_on_frame(frame_bgr, t_sec, picture_items):
+    """Composites active first-class `pictures[]` overlays at timeline timestamp `t_sec`.
+    Supports layout presets (`top_card`, `center_showcase`, `pip_top_right`, `polaroid`, `split_top`,
+    `fullscreen`, etc.), smooth animations (`pop_in`, `fade`, `slide_down`, `slide_up`, `slide_left`,
+    `slide_right`, `zoom_in`), optional `ken_burns` motion, and optional `dim_background`."""
+    if not picture_items:
+        return frame_bgr
+
+    active_items = []
+    for item in picture_items:
+        if not isinstance(item, dict):
+            continue
+        p_path = item.get("path") or item.get("image_path")
+        if not p_path:
+            continue
+        s0 = float(item.get("start_sec", 0.0) or 0.0)
+        s1 = float(item.get("end_sec", 0.0) or 0.0)
+        if s0 <= t_sec <= s1 and s1 > s0:
+            active_items.append(item)
+    if not active_items:
+        return frame_bgr
+
+    out_frame = frame_bgr
+    h, w = out_frame.shape[:2]
+
+    for raw_item in active_items:
+        layout_name = str(raw_item.get("layout") or raw_item.get("preset") or "").strip().lower()
+        cfg = dict(PICTURE_LAYOUT_PRESETS.get(layout_name, {}))
+        cfg.update(raw_item)
+
+        img_path = cfg.get("path") or cfg.get("image_path")
+        s0 = float(cfg.get("start_sec", 0.0))
+        s1 = float(cfg.get("end_sec", 0.0))
+        dur = max(s1 - s0, 0.15)
+        elapsed = max(0.0, t_sec - s0)
+        rem = max(0.0, s1 - t_sec)
+
+        xp = float(cfg.get("x_pct", 50.0))
+        yp = float(cfg.get("y_pct", 24.0))
+        plate = build_image_overlay_plate(
+            w,
+            h,
+            img_path,
+            y_pct=yp,
+            width_pct=cfg.get("width_pct", 78.0),
+            corner_radius=int(cfg.get("corner_radius", 20)),
+            x_pct=xp,
+            max_height_pct=cfg.get("max_height_pct", None),
+            fit_mode=cfg.get("fit_mode", "contain"),
+            aspect_ratio=cfg.get("aspect_ratio", None),
+            frame_style=cfg.get("frame_style", "card"),
+            border_px=int(cfg.get("border_px", 0) or 0),
+            border_color=cfg.get("border_color", "#FFFFFF"),
+            tilt_deg=float(cfg.get("tilt_deg", 0.0) or 0.0),
+            caption=cfg.get("caption", None),
+            caption_font=cfg.get("caption_font", None),
+            caption_color=cfg.get("caption_color", None),
+            shadow=bool(cfg.get("shadow", True)),
+        )
+        if plate is None:
+            continue
+
+        s_bgr, s_alpha = plate
+        anim = str(cfg.get("animation", "pop_in") or "pop_in").strip().lower()
+        fi_dur = float(cfg.get("fade_in_sec", min(0.28, dur * 0.25)) or min(0.28, dur * 0.25))
+        fo_dur = float(cfg.get("fade_out_sec", min(0.24, dur * 0.25)) or min(0.24, dur * 0.25))
+        fi_dur = max(min(fi_dur, dur * 0.48), 0.04)
+        fo_dur = max(min(fo_dur, dur * 0.48), 0.04)
+
+        fade_in = float(smootherstep(min(elapsed / fi_dur, 1.0)))
+        fade_out = float(smootherstep(min(rem / fo_dur, 1.0)))
+        opacity = float(np.clip(float(cfg.get("opacity", 1.0) or 1.0), 0.0, 1.0))
+        vis = fade_in * fade_out * opacity
+        if vis <= 0.008:
+            continue
+
+        # Optional smooth background dimming behind the shared picture
+        dim_bg = float(np.clip(float(cfg.get("dim_background", 0.0) or 0.0), 0.0, 0.85))
+        if dim_bg > 0.01:
+            bg_gain = 1.0 - dim_bg * vis
+            out_frame = cv2.convertScaleAbs(out_frame, alpha=float(bg_gain), beta=0)
+
+        # Compute transform (translation + scale) around the card's anchor center (cx, cy)
+        cx = w * (float(np.clip(xp, 4.0, 96.0)) / 100.0)
+        cy = h * (float(np.clip(yp, 4.0, 96.0)) / 100.0)
+        dx, dy, scale = 0.0, 0.0, 1.0
+
+        if anim == "pop_in":
+            in_u = min(elapsed / max(fi_dur, 0.06), 1.0)
+            out_u = min(rem / max(fo_dur, 0.06), 1.0)
+            # Gentle overshoot spring curve: 0.86 -> 1.018 -> 1.0
+            if in_u < 1.0:
+                sp = smootherstep(in_u)
+                overshoot = float(np.sin(in_u * np.pi)) * 0.022
+                scale *= (0.86 + 0.14 * sp + overshoot)
+            if out_u < 1.0:
+                scale *= (0.92 + 0.08 * smootherstep(out_u))
+        elif anim == "zoom_in":
+            in_u = min(elapsed / max(fi_dur, 0.06), 1.0)
+            scale *= (0.90 + 0.10 * smootherstep(in_u))
+        elif anim in ("drop_from_top", "slide_down"):
+            slide_dur = min(0.45, dur * 0.35)
+            sp = float(smootherstep(min(elapsed / max(slide_dur, 0.05), 1.0)))
+            dy = -(1.0 - sp) * h * 0.22
+        elif anim == "slide_up":
+            slide_dur = min(0.45, dur * 0.35)
+            sp = float(smootherstep(min(elapsed / max(slide_dur, 0.05), 1.0)))
+            dy = (1.0 - sp) * h * 0.22
+        elif anim == "slide_left":
+            slide_dur = min(0.42, dur * 0.35)
+            sp = float(smootherstep(min(elapsed / max(slide_dur, 0.05), 1.0)))
+            dx = (1.0 - sp) * w * 0.35
+        elif anim == "slide_right":
+            slide_dur = min(0.42, dur * 0.35)
+            sp = float(smootherstep(min(elapsed / max(slide_dur, 0.05), 1.0)))
+            dx = -(1.0 - sp) * w * 0.35
+
+        # Optional subtle Ken Burns slow push-in/pull-out while displayed
+        kb = cfg.get("ken_burns", None)
+        if kb:
+            life_p = float(smootherstep(elapsed / dur))
+            if isinstance(kb, str):
+                kbs = kb.strip().lower()
+                if kbs in ("in", "push_in", "zoom_in"):
+                    scale *= (1.0 + 0.055 * life_p)
+                elif kbs in ("out", "pull_out", "zoom_out"):
+                    scale *= (1.055 - 0.055 * life_p)
+            elif isinstance(kb, (int, float)) and abs(float(kb)) > 1e-4:
+                amt_kb = float(np.clip(float(kb), -0.20, 0.20))
+                scale *= (1.0 + amt_kb * life_p) if amt_kb > 0 else (1.0 - amt_kb * (1.0 - life_p))
+
+        if abs(dx) > 0.25 or abs(dy) > 0.25 or abs(scale - 1.0) > 0.0015:
+            tx = cx * (1.0 - scale) + dx
+            ty = cy * (1.0 - scale) + dy
+            M = np.array([[scale, 0.0, tx], [0.0, scale, ty]], dtype=np.float32)
+            w_bgr = cv2.warpAffine(s_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+            w_a = cv2.warpAffine(s_alpha, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT) * np.float32(vis)
+            out_frame = fast_blend_bgr(w_bgr, out_frame, w_a)
+        else:
+            out_frame = fast_blend_bgr(s_bgr, out_frame, s_alpha * np.float32(vis))
+
+    return out_frame
 
 
 def composite_subtitle_on_frame(
@@ -1963,6 +2791,13 @@ def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade
                 kx /= max(float(kx.sum()), 1e-6)
                 canvas = cv2.filter2D(canvas, -1, kx.reshape(1, -1))
             out.append(canvas)
+
+        elif t in ("bw_fade", "bw_dissolve", "color_to_bw"):
+            # Cinema B&W color fade transition: Clip A smoothly drains to monochrome, dissolves cleanly
+            # in cohesive B&W at midpoint, and Clip B blooms smoothly back into full color.
+            bw_amt = float(np.clip(np.sin(p * np.pi) ** 0.75, 0.0, 1.0))
+            blended = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
+            out.append(apply_bw_blend(blended, bw_amt, bw_style="cinema"))
 
         else:  # crossfade (default smooth S-curve dissolve)
             out.append(cv2.addWeighted(fA, 1.0 - s, fB, s, 0))

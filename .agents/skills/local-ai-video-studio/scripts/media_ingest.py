@@ -7,6 +7,7 @@ from studio_platform import resolve_ffmpeg_exe
 
 VIDEO_EXTS = {".mov", ".mp4", ".mkv", ".webm", ".m4v", ".avi", ".mts"}
 AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg"}
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 
 RESOLUTION_PRESETS = {
     "9:16": (1080, 1920),
@@ -73,8 +74,30 @@ def inspect_media(path, detect_focus=True):
         raise FileNotFoundError(f"Media file not found: {path}")
 
     ext = os.path.splitext(path)[1].lower()
+    if ext in PHOTO_EXTS:
+        from PIL import Image, ImageOps
+        with Image.open(path) as im:
+            im = ImageOps.exif_transpose(im)
+            w, h = im.size
+        return {
+            "path": os.path.abspath(path),
+            "filename": os.path.basename(path),
+            "extension": ext,
+            "size_bytes": os.path.getsize(path),
+            "media_type": "photo",
+            "duration_sec": 0.0,
+            "rotation_degrees": 0.0,
+            "width": int(w),
+            "height": int(h),
+            "aspect_ratio": round(w / max(h, 1), 4),
+            "orientation": "vertical" if h > w else ("horizontal" if w > h else "square"),
+            "fps": 25.0,
+            "is_hdr": False,
+            "has_audio": False,
+            "auto_focus_xy": [0.5, 0.45],
+        }
     if ext not in VIDEO_EXTS and ext not in AUDIO_EXTS:
-        raise ValueError(f"Unsupported non-video file '{path}'. This studio is video-only (photos are edited in RapidRAW).")
+        raise ValueError(f"Unsupported media file '{path}'. Supported: video, audio, or photo cutaway ({sorted(PHOTO_EXTS)}).")
 
     info = {
         "path": os.path.abspath(path),

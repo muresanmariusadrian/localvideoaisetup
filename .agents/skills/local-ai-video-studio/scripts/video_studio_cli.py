@@ -34,6 +34,8 @@ from media_ingest import (
 from transitions_and_fx import (
     MODEL_CACHE_DIR,
     COLOR_GRADE_PRESETS,
+    BW_STYLES,
+    PICTURE_LAYOUT_PRESETS,
     TITLE_STYLES,
     SUBTITLE_STYLES,
     PRO_TRANSITION_TYPES,
@@ -41,6 +43,9 @@ from transitions_and_fx import (
     apply_color_grade,
     apply_color_adjust,
     has_active_color_adjust,
+    apply_bw_blend,
+    apply_clip_bw_fade,
+    apply_color_fades,
     detect_face_center_norm,
     apply_zoom_moments,
     apply_eased_zoom_frame,
@@ -49,6 +54,8 @@ from transitions_and_fx import (
     composite_title_on_frame,
     expand_clip_subtitle_cues,
     composite_subtitle_on_frame,
+    composite_pictures_on_frame,
+    render_photo_clip_base_frame,
     apply_video_frame_motion,
 )
 from audio_engine import (
@@ -74,6 +81,21 @@ from video_masking import (
     CompiledLayerMask,
     parse_mask_config,
     extract_ai_subject_matte_video,
+)
+from ai_workflow import (
+    COLOR_QUICK_PRESETS,
+    build_auto_draft_timeline,
+    build_visual_clip_index,
+    build_folder_visual_index,
+    check_timeline,
+    render_timeline_storyboard,
+    edit_add_picture,
+    edit_add_bw_fade,
+    edit_add_question,
+    edit_ripple_cut_range,
+    edit_color_adjust,
+    edit_audio_settings,
+    build_studio_schema,
 )
 from motion_blur import (
     MOTION_BLUR_MODES,
@@ -406,10 +428,33 @@ def cmd_inspect(args):
 
 
 def cmd_analyze(args):
-    """All-in-one local media analyzer for Sony clips: runs inspect + FFmpeg silencedetect +
-    optional Romanian Whisper transcription (auto-chunked to 1-line 3-4 word Reel cues).
-    Saves full JSON to --output and prints a compact, token-lean summary to stdout."""
+    """All-in-one local media analyzer for Sony clips or shoot folders:
+    - Single clip: runs inspect + FFmpeg silencedetect + optional Romanian Whisper + optional --visual contact sheet.
+    - Folder path: scans all video clips locally and builds one combined visual index sheet + compact clip table."""
     in_path = os.path.abspath(args.input)
+
+    # Folder / multi-clip visual index mode
+    if os.path.isdir(in_path):
+        folder_name = os.path.basename(in_path.rstrip("\\/")) or "folder"
+        sheet_out = getattr(args, "visual_out", None) or os.path.join(QC_SCRATCH_DIR, f"{folder_name}_folder_index.jpg")
+        full_folder = build_folder_visual_index(in_path, sheet_out, max_clips=int(getattr(args, "max_clips", 32) or 32))
+        if getattr(args, "output", None):
+            out_abs = os.path.abspath(args.output)
+            os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+            with open(out_abs, "w", encoding="utf-8") as f:
+                json.dump(full_folder, f, indent=2, ensure_ascii=False)
+        compact_folder = {
+            "status": "ok",
+            "mode": "folder_visual_index",
+            "folder": full_folder["folder"],
+            "saved_json": os.path.abspath(args.output).replace("\\", "/") if getattr(args, "output", None) else None,
+            "clip_count": full_folder["clip_count"],
+            "contact_sheet_path": full_folder["contact_sheet_path"],
+            "clips_summary": full_folder["clips_summary"],
+        }
+        print(json.dumps(compact_folder, indent=2, ensure_ascii=False))
+        return
+
     meta = inspect_media(in_path, detect_focus=False)
     has_audio = bool(meta.get("has_audio", False))
 
@@ -432,6 +477,18 @@ def cmd_analyze(args):
             max_lines=int(getattr(args, "max_lines", 1)),
         )
 
+    visual_info = None
+    if getattr(args, "visual", False) and meta.get("media_type") == "video":
+        stem = os.path.splitext(os.path.basename(in_path))[0] or "clip"
+        sheet_out = getattr(args, "visual_out", None) or os.path.join(QC_SCRATCH_DIR, f"{stem}_visual_index.jpg")
+        visual_info = build_visual_clip_index(
+            in_path,
+            sheet_out,
+            num_samples=int(getattr(args, "samples", 12) or 12),
+            fps_hint=meta.get("fps", 25.0),
+            has_audio=has_audio,
+        )
+
     full_payload = {
         "status": "ok",
         "media": {
@@ -444,12 +501,15 @@ def cmd_analyze(args):
             "duration_sec": meta.get("duration_sec"),
             "has_audio": has_audio,
             "is_hdr": meta.get("is_hdr", False),
+            "auto_focus_xy": visual_info["recommended_focus_xy"] if visual_info else meta.get("auto_focus_xy"),
         },
         "silences": silences,
         "cue_count": len(tr_full.get("cues", [])) if tr_full else 0,
         "full_text": tr_full.get("full_text", "") if tr_full else "",
         "cues": tr_full.get("cues", []) if tr_full else [],
     }
+    if visual_info is not None:
+        full_payload["visual"] = visual_info
 
     if getattr(args, "output", None):
         os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
@@ -470,7 +530,225 @@ def cmd_analyze(args):
         "cue_count": full_payload["cue_count"],
         "cues": compact_cues,
     }
+    if visual_info is not None:
+        compact_out["visual"] = visual_info
     print(json.dumps(compact_out, indent=2, ensure_ascii=False))
+
+
+def cmd_draft(args):
+    """Builds a minimal, ready-to-render rough-cut Timeline JSON locally from a video clip
+    or existing `analyze` JSON: auto-cuts dead air, alternates lossless 4K crop scales,
+    flags/drops retakes, and ripple-remaps all subtitle timestamps."""
+    analysis_path = getattr(args, "analysis", None)
+    in_path = getattr(args, "input", None)
+    if not analysis_path and not in_path:
+        raise ValueError("Provide either --input <video> or --analysis <analysis.json>.")
+
+    silences = []
+    cues = []
+    focus_xy = None
+
+    if analysis_path:
+        with open(analysis_path, "r", encoding="utf-8-sig") as f:
+            an = json.load(f)
+        media = an.get("media") or {}
+        src_path = os.path.abspath(in_path or media.get("path") or "")
+        if not src_path:
+            raise ValueError("Analysis JSON missing media.path; also pass --input <video>.")
+        dur_sec = float(media.get("duration_sec") or 0.0)
+        if dur_sec <= 0.0 and os.path.exists(src_path):
+            dur_sec = float(inspect_media(src_path, detect_focus=False).get("duration_sec") or 0.0)
+        silences = an.get("silences") or []
+        cues = an.get("cues") or []
+        focus_xy = media.get("auto_focus_xy")
+    else:
+        src_path = os.path.abspath(in_path)
+        meta = inspect_media(src_path, detect_focus=False)
+        dur_sec = float(meta.get("duration_sec") or 0.0)
+        has_audio = bool(meta.get("has_audio", False))
+        focus_xy = meta.get("auto_focus_xy")
+        if has_audio and meta.get("media_type") == "video":
+            silences = detect_audio_silences(
+                src_path,
+                noise_db=float(getattr(args, "silence_db", -34.0)),
+                min_silence_sec=float(getattr(args, "min_pause", 0.90)) * 0.8,
+            )
+            if not getattr(args, "no_transcribe", False):
+                tr = transcribe_media_ro(
+                    src_path,
+                    language=getattr(args, "language", "ro") or "ro",
+                    model_size=getattr(args, "model", "large-v3-turbo") or "large-v3-turbo",
+                    max_words_per_cue=int(getattr(args, "max_words", 4)),
+                    max_chars_per_cue=int(getattr(args, "max_chars", 28)),
+                    max_lines=int(getattr(args, "max_lines", 1)),
+                )
+                cues = tr.get("cues", [])
+
+    crop_cycle_str = getattr(args, "crop_cycle", "1.0,1.16,1.28,1.16") or "1.0,1.16,1.28,1.16"
+    crop_cycle = [float(x.strip()) for x in crop_cycle_str.split(",") if x.strip()]
+
+    timeline, summary = build_auto_draft_timeline(
+        source_path=src_path,
+        duration_sec=dur_sec,
+        silences=silences,
+        cues=cues,
+        preset=getattr(args, "preset", "alexandra_reel"),
+        auto_cut=not bool(getattr(args, "no_auto_cut", False)),
+        alternate_crops=not bool(getattr(args, "no_alternate_crops", False)),
+        crop_cycle=crop_cycle,
+        focus_xy=focus_xy,
+        min_pause_sec=float(getattr(args, "min_pause", 0.90)),
+        pad_sec=float(getattr(args, "pad", 0.18)),
+        exclude_ranges=getattr(args, "cut_ranges", None),
+        detect_retakes=True,
+        drop_retakes=bool(getattr(args, "drop_retakes", False)),
+    )
+
+    out_path = getattr(args, "output", None)
+    if not out_path:
+        stem = os.path.splitext(os.path.basename(src_path))[0] or "draft"
+        out_path = os.path.join("projects", f"{stem}_draft.json")
+    out_abs = os.path.abspath(out_path)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    with open(out_abs, "w", encoding="utf-8") as f:
+        json.dump(timeline, f, indent=2, ensure_ascii=False)
+
+    summary["output_timeline"] = out_abs.replace("\\", "/")
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+def cmd_check(args):
+    """Zero-cost pre-flight timeline linter & text storyboard (<50ms, zero video decode)."""
+    tl_path = os.path.abspath(args.timeline)
+    with open(tl_path, "r", encoding="utf-8-sig") as f:
+        raw_tl = json.load(f)
+    report = check_timeline(raw_tl, resolve_fn=resolve_timeline_presets_and_questions)
+    report["timeline_path"] = tl_path.replace("\\", "/")
+    print(json.dumps(report, indent=2, ensure_ascii=False))
+    if getattr(args, "strict", False) and not report.get("passed"):
+        sys.exit(2)
+
+
+def cmd_storyboard(args):
+    """Renders 8-12 WYSIWYG proxy keyframes directly from a Timeline JSON in ~1-2s (no MP4 encode)."""
+    tl_path = os.path.abspath(args.timeline)
+    with open(tl_path, "r", encoding="utf-8-sig") as f:
+        raw_tl = json.load(f)
+    stem = os.path.splitext(os.path.basename(tl_path))[0] or "timeline"
+    out_jpg = getattr(args, "output", None) or os.path.join(QC_SCRATCH_DIR, f"{stem}_storyboard.jpg")
+    res = render_timeline_storyboard(
+        raw_tl,
+        out_jpg,
+        num_frames=int(getattr(args, "frames", 8) or 8),
+        resolve_fn=resolve_timeline_presets_and_questions,
+        resolve_res_fn=resolve_resolution,
+    )
+    res["timeline_path"] = tl_path.replace("\\", "/")
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_schema(args):
+    """Prints a single ~350-token self-describing studio cheat sheet for any LLM."""
+    presets = load_studio_presets()
+    as_text = bool(getattr(args, "text", False))
+    out = build_studio_schema(presets_dict=presets, as_text=as_text)
+    if as_text:
+        print(out)
+    else:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+
+
+def cmd_edit(args):
+    """Applies a single atomic edit to a Timeline JSON without rewriting it manually."""
+    tl_path = os.path.abspath(args.timeline)
+    with open(tl_path, "r", encoding="utf-8-sig") as f:
+        tl = json.load(f)
+
+    action = args.edit_action
+    if action == "add-picture":
+        res = edit_add_picture(
+            tl,
+            path=args.path,
+            start_sec=args.start,
+            end_sec=args.end,
+            layout=args.layout,
+            x_pct=args.x_pct,
+            y_pct=args.y_pct,
+            width_pct=args.width_pct,
+            max_height_pct=args.max_height_pct,
+            caption=args.caption,
+            animation=args.animation,
+            frame_style=args.frame_style,
+            tilt_deg=args.tilt,
+            dim_background=args.dim_background,
+            ken_burns=args.ken_burns,
+            z_order=args.z_order,
+        )
+    elif action == "add-bw-fade":
+        res = edit_add_bw_fade(
+            tl,
+            start_sec=args.start,
+            end_sec=args.end,
+            mode=args.mode,
+            bw_style=args.style,
+            fade_in_sec=args.fade_in,
+            fade_out_sec=args.fade_out,
+            intensity=args.intensity,
+            contrast=args.contrast,
+            vignette=args.vignette,
+            hold_after=(True if args.hold_after else (False if args.no_hold_after else None)),
+            after_subtitles=bool(args.after_subtitles),
+            intro_sec=args.intro,
+            outro_sec=args.outro,
+        )
+    elif action == "add-question":
+        res = edit_add_question(
+            tl,
+            start_sec=args.start,
+            end_sec=args.end,
+            text=args.text,
+            y_pct=args.y_pct,
+            font=args.font,
+            size=args.size,
+        )
+    elif action == "cut-range":
+        res = edit_ripple_cut_range(tl, args.start, args.end, inspect_fn=inspect_media)
+    elif action == "color":
+        res = edit_color_adjust(
+            tl,
+            set_pairs=args.set,
+            quick_preset=args.quick_preset,
+            clip_index=args.clip,
+            reset=bool(args.reset),
+        )
+    elif action == "audio":
+        res = edit_audio_settings(
+            tl,
+            voice_enhance=args.voice,
+            loudnorm=args.loudnorm,
+            music_path=args.music,
+            music_volume=args.music_volume,
+            duck=args.duck,
+        )
+    else:
+        raise ValueError(f"Unknown edit action: {action}")
+
+    with open(tl_path, "w", encoding="utf-8") as f:
+        json.dump(tl, f, indent=2, ensure_ascii=False)
+
+    res["timeline_path"] = tl_path.replace("\\", "/")
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+def cmd_schema(args):
+    """Prints a single ~350-token self-describing studio cheat sheet for any LLM."""
+    presets = load_studio_presets()
+    as_text = bool(getattr(args, "text", False))
+    out = build_studio_schema(presets_dict=presets, as_text=as_text)
+    if as_text:
+        print(out)
+    else:
+        print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
 def cmd_transcribe(args):
@@ -790,9 +1068,53 @@ def prepare_clip_stream(
     color_grade = clip_cfg.get("color_grade", global_color_grade)
     color_adjust = clip_cfg.get("color_adjust", global_color_adjust)
     use_color_adjust = has_active_color_adjust(color_adjust)
+    clip_bw_fade = clip_cfg.get("bw_fade", None)
     title_overlay = clip_cfg.get("title_overlay", None)
     clip_stabilize = parse_stabilize_config(clip_cfg.get("stabilize", global_stabilize))
     clip_motion_blur = parse_motion_blur_config(clip_cfg.get("motion_blur", global_motion_blur))
+
+    # Still photo cutaway clip inside a video timeline (supports fit_mode, zoom/Ken Burns, grading, B&W fade, transitions)
+    if meta["media_type"] == "photo":
+        duration_sec = max(float(clip_cfg.get("duration_sec", 2.5) or 2.5), 0.1)
+        total_p_frames = max(int(round(duration_sec * target_fps)), 2)
+        crop_scale = float(clip_cfg.get("crop_scale", 1.0) or 1.0)
+        eased_zoom_cfg = clip_cfg.get("eased_zoom", None)
+        video_effect = clip_cfg.get("effect", "none")
+        clip_focus_xy = focus_xy if (isinstance(focus_xy, (list, tuple)) and len(focus_xy) == 2) else (meta.get("auto_focus_xy") or (0.5, 0.45))
+
+        def _photo_gen():
+            base_frame = render_photo_clip_base_frame(
+                path,
+                target_w,
+                target_h,
+                fit_mode=fit_mode,
+                focus_xy=focus_xy,
+            )
+            title_plate = build_title_overlay_plate(target_w, target_h, title_overlay) if title_overlay else None
+            for out_idx in range(total_p_frames):
+                frm = base_frame.copy()
+                if crop_scale > 1.002 or eased_zoom_cfg:
+                    frm = apply_eased_zoom_frame(
+                        frm,
+                        out_idx,
+                        total_p_frames,
+                        eased_zoom_cfg,
+                        crop_scale=crop_scale,
+                        default_focus_xy=clip_focus_xy,
+                    )
+                if video_effect and video_effect not in ("none", "static", "parallax_push"):
+                    frm = apply_video_frame_motion(frm, out_idx, total_p_frames, effect=video_effect)
+                if color_grade:
+                    frm = apply_color_grade(frm, color_grade)
+                if use_color_adjust:
+                    frm = apply_color_adjust(frm, color_adjust, frame_idx=out_idx)
+                if clip_bw_fade:
+                    frm = apply_clip_bw_fade(frm, out_idx, total_p_frames, target_fps, clip_bw_fade)
+                if title_plate is not None:
+                    frm = composite_title_on_frame(frm, title_plate, out_idx, total_p_frames)
+                yield frm
+
+        return meta, None, total_p_frames, _photo_gen()
 
     # Video clip: normalize VFR/HDR/aspect into persistent NORM_CACHE_DIR so on-the-fly tweaks are instant
     start_sec = float(clip_cfg.get("start_sec", 0.0))
@@ -958,6 +1280,8 @@ def prepare_clip_stream(
             frame = apply_color_grade(frame, color_grade)
         if use_color_adjust:
             frame = apply_color_adjust(frame, color_adjust, frame_idx=out_idx)
+        if clip_bw_fade:
+            frame = apply_clip_bw_fade(frame, out_idx, total_v_frames, target_fps, clip_bw_fade)
         if title_plate is not None:
             frame = composite_title_on_frame(frame, title_plate, out_idx, total_v_frames)
         return frame
@@ -1614,6 +1938,11 @@ def cmd_render(args):
     enable_sfx = bool(tl.get("enable_transition_sfx", False))
     fade_in_tl_sec = max(0.0, float(tl.get("fade_in_sec", 0.0) or 0.0))
     fade_out_tl_sec = max(0.0, float(tl.get("fade_out_sec", 0.0) or 0.0))
+    bw_fade_in_sec = max(0.0, float(tl.get("bw_fade_in_sec", 0.0) or 0.0))
+    bw_fade_out_sec = max(0.0, float(tl.get("bw_fade_out_sec", 0.0) or 0.0))
+    global_bw_style = str(tl.get("bw_style", "cinema") or "cinema").strip().lower()
+    color_fades = tl.get("color_fades", []) or []
+    pictures = list(tl.get("pictures") or []) + list(tl.get("image_overlays") or [])
     global_sub_style = tl.get("subtitle_style", "clean_minimal")
     global_sub_pos = tl.get("subtitle_position", "bottom")
     global_sub_y_pct = tl.get("subtitle_y_pct", None)
@@ -1680,7 +2009,11 @@ def cmd_render(args):
             trans_out_sec = 0.0
         else:
             trans_out_type = raw_t_type
-            default_dur = 0.60 if trans_out_type == "dip_to_black" else (0.30 if trans_out_type.startswith("whip_pan") else 0.50)
+            default_dur = (
+                0.60 if trans_out_type == "dip_to_black"
+                else (0.65 if trans_out_type in ("bw_fade", "bw_dissolve")
+                else (0.30 if trans_out_type.startswith("whip_pan") else 0.50))
+            )
             trans_out_sec = max(0.0, float(next_trans.get("duration_sec", default_dur)))
         overlap_out = int(round(trans_out_sec * target_fps)) if trans_out_sec > 0 and idx < len(clips) - 1 else 0
         overlap_in = prev_overlap_frames
@@ -1848,8 +2181,20 @@ def cmd_render(args):
 
         fade_in_frames = int(round(fade_in_tl_sec * target_fps))
         fade_out_frames = int(round(fade_out_tl_sec * target_fps))
+        bw_in_frames = int(round(bw_fade_in_sec * target_fps))
+        bw_out_frames = int(round(bw_fade_out_sec * target_fps))
         pre_zooms = [z for z in zoom_moments if not z.get("after_subtitles")] if zoom_moments else []
         post_zooms = [z for z in zoom_moments if z.get("after_subtitles")] if zoom_moments else []
+        pre_color_fades = [c for c in color_fades if isinstance(c, dict) and not c.get("after_subtitles")] if color_fades else []
+        post_color_fades = [c for c in color_fades if isinstance(c, dict) and c.get("after_subtitles")] if color_fades else []
+        below_sub_pictures = [
+            p for p in pictures
+            if isinstance(p, dict) and str(p.get("z_order", "below_subtitles") or "below_subtitles").strip().lower() != "above_subtitles"
+        ]
+        above_sub_pictures = [
+            p for p in pictures
+            if isinstance(p, dict) and str(p.get("z_order", "") or "").strip().lower() == "above_subtitles"
+        ]
 
         def _write_frame(frm):
             nonlocal last_pct_emitted, abs_frame_idx, detected_face_xy
@@ -1861,6 +2206,22 @@ def cmd_render(args):
                         fallback_xy = first_meta.get("auto_focus_xy") or (0.5, 0.38)
                         detected_face_xy = detect_face_center_norm(frm, fallback_xy=fallback_xy)
                     frm = apply_zoom_moments(frm, t_now, pre_zooms, default_focus_xy=detected_face_xy)
+                if pre_color_fades:
+                    frm = apply_color_fades(frm, t_now, pre_color_fades)
+                # Optional timeline-level intro B&W-to-color bloom / outro color-to-B&W fade
+                tl_bw_amt = 0.0
+                if bw_in_frames > 0 and abs_frame_idx < bw_in_frames:
+                    u = abs_frame_idx / float(max(bw_in_frames, 1))
+                    tl_bw_amt = max(tl_bw_amt, 1.0 - (u * u * u * (u * (u * 6.0 - 15.0) + 10.0)))
+                if bw_out_frames > 0 and total_expected_frames > 0:
+                    rem_bw = total_expected_frames - 1 - abs_frame_idx
+                    if rem_bw < bw_out_frames:
+                        u = max(0.0, 1.0 - (rem_bw / float(max(bw_out_frames, 1))))
+                        tl_bw_amt = max(tl_bw_amt, u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+                if tl_bw_amt > 0.002:
+                    frm = apply_bw_blend(frm, tl_bw_amt, bw_style=global_bw_style)
+                if below_sub_pictures:
+                    frm = composite_pictures_on_frame(frm, t_now, below_sub_pictures)
                 if subtitle_cues:
                     frm = composite_subtitle_on_frame(
                         frm,
@@ -1874,6 +2235,10 @@ def cmd_render(args):
                         default_size=global_sub_size,
                         default_max_lines=global_sub_max_lines,
                     )
+                if above_sub_pictures:
+                    frm = composite_pictures_on_frame(frm, t_now, above_sub_pictures)
+                if post_color_fades:
+                    frm = apply_color_fades(frm, t_now, post_color_fades)
                 if post_zooms:
                     frm = apply_zoom_moments(frm, t_now, post_zooms, default_focus_xy=(0.5, 0.48))
                 # Optional cinema intro fade-in from black / outro fade-out to black
@@ -2108,7 +2473,39 @@ def cmd_render(args):
         "transitions_rendered": transition_log,
         "validation": validation_report,
     }
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    # Save full diagnostics to scratch report JSON; print ultra-compact stdout by default (--verbose for full)
+    os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
+    report_json_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}_render_report.json")
+    try:
+        with open(report_json_path, "w", encoding="utf-8") as rf:
+            json.dump(summary, rf, indent=2, ensure_ascii=False)
+    except Exception:
+        report_json_path = None
+
+    if getattr(args, "verbose", False):
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        compact_summary = {
+            "status": "ok",
+            "output_video": summary["output_video"],
+            "resolution": summary["resolution"],
+            "fps": summary["fps"],
+            "duration_sec": summary["duration_sec"],
+            "render_wall_time_sec": round(t_render_wall, 2),
+            "exported_srt": summary["exported_srt"],
+            "exported_cover": summary["exported_cover"],
+            "report_json": os.path.abspath(report_json_path).replace("\\", "/") if report_json_path else None,
+            "validation": {
+                "passed": validation_report.get("passed", False),
+                "contact_sheet_path": validation_report.get("contact_sheet_path"),
+                "total_frames": validation_report.get("total_frames", 0),
+                "metrics": {
+                    "black_frames_count": validation_report.get("metrics", {}).get("black_frames_count", 0),
+                    "mean_luma": validation_report.get("metrics", {}).get("mean_luma", 0.0),
+                },
+            },
+        }
+        print(json.dumps(compact_summary, indent=2, ensure_ascii=False))
 
 
 def compute_timeline_spans(timeline):
@@ -2646,9 +3043,127 @@ def build_parser():
     p_an.add_argument("--silence-db", type=float, default=-34.0, help="FFmpeg silencedetect threshold in dB (default -34)")
     p_an.add_argument("--min-silence", type=float, default=0.85, help="Minimum silence gap in seconds (default 0.85)")
     p_an.add_argument("--no-transcribe", action="store_true", help="Skip Whisper transcription (for silent B-roll)")
+    p_an.add_argument("--visual", action="store_true", help="Generate a low-RAM visual contact sheet + scene/focus/cover recommendations")
+    p_an.add_argument("--samples", type=int, default=12, help="Number of keyframes to sample for --visual (default 12, max 24)")
+    p_an.add_argument("--visual-out", default=None, help="Optional output path for the visual index JPEG")
+    p_an.add_argument("--max-clips", type=int, default=32, help="Max video clips to index when --input is a folder (default 32)")
     p_an.add_argument("--output", "-o", default=None, help="Optional path to save full analysis JSON")
     p_an.add_argument("--srt", default=None, help="Optional path to save .srt")
     p_an.set_defaults(func=cmd_analyze)
+
+    # draft (local auto-rough-cut + crop alternation + retake detection + ripple subtitle remapping)
+    p_dr = sub.add_parser("draft", help="Auto-generate a ready-to-render rough-cut timeline JSON locally (cuts silences, alternates 4K crops, remaps subtitles)")
+    p_dr.add_argument("--input", "-i", default=None, help="Input video file (.MP4/.MOV)")
+    p_dr.add_argument("--analysis", "-a", default=None, help="Existing `analyze` JSON (instant, skips re-running Whisper/FFmpeg)")
+    p_dr.add_argument("--preset", "-p", default="alexandra_reel", help="Studio preset name (default 'alexandra_reel', or 'none')")
+    p_dr.add_argument("--output", "-o", default=None, help="Output timeline JSON path (default projects/<stem>_draft.json)")
+    p_dr.add_argument("--no-auto-cut", action="store_true", help="Keep full source duration without auto-cutting silences")
+    p_dr.add_argument("--no-alternate-crops", action="store_true", help="Keep crop_scale=1.0 on all clips")
+    p_dr.add_argument("--crop-cycle", default="1.0,1.16,1.28,1.16", help="Comma-separated lossless 4K crop scales to alternate across cuts")
+    p_dr.add_argument("--min-pause", type=float, default=0.90, help="Minimum internal silence gap in seconds to cut (default 0.90)")
+    p_dr.add_argument("--pad", type=float, default=0.18, help="Speech breath padding in seconds around cuts (default 0.18)")
+    p_dr.add_argument("--cut-ranges", default=None, help="Extra source ranges to cut out, e.g. '0.0-3.5,14.0-19.2'")
+    p_dr.add_argument("--drop-retakes", action="store_true", help="Automatically drop earlier false-start retake segments")
+    p_dr.add_argument("--silence-db", type=float, default=-34.0, help="FFmpeg silencedetect threshold in dB (when using --input)")
+    p_dr.add_argument("--language", "-l", default="ro", help="Language code for Whisper (when using --input)")
+    p_dr.add_argument("--model", "-m", default="large-v3-turbo", choices=["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"], help="Whisper model size")
+    p_dr.add_argument("--max-words", type=int, default=4, help="Max words per subtitle cue (default 4)")
+    p_dr.add_argument("--max-chars", type=int, default=28, help="Max chars per subtitle cue (default 28)")
+    p_dr.add_argument("--max-lines", type=int, default=1, help="Max lines per subtitle cue (default 1)")
+    p_dr.add_argument("--no-transcribe", action="store_true", help="Skip Whisper transcription (for silent B-roll)")
+    p_dr.set_defaults(func=cmd_draft)
+
+    # check (zero-cost pre-flight linter & text storyboard)
+    p_ck = sub.add_parser("check", help="Validate a timeline JSON in <50ms (typos, missing files, bounds, storyboard) without rendering")
+    p_ck.add_argument("--timeline", "-t", required=True, help="Path to timeline JSON file")
+    p_ck.add_argument("--strict", action="store_true", help="Exit with code 2 if any validation error is found")
+    p_ck.set_defaults(func=cmd_check)
+
+    # storyboard (instant ~1-2s visual pre-render preview sheet without encoding MP4)
+    p_sb = sub.add_parser("storyboard", help="Render 8-12 WYSIWYG proxy keyframes directly from a timeline JSON in ~1-2s (no MP4 encode)")
+    p_sb.add_argument("--timeline", "-t", required=True, help="Path to timeline JSON file")
+    p_sb.add_argument("--frames", "-n", type=int, default=8, help="Number of keyframes to render (default 8, max 16)")
+    p_sb.add_argument("--output", "-o", default=None, help="Optional output JPEG path (defaults to exports/<name>_storyboard.jpg)")
+    p_sb.set_defaults(func=cmd_storyboard)
+
+    # edit (atomic natural-language-friendly timeline mutations — zero full-JSON rewrites)
+    p_ed = sub.add_parser("edit", help="Apply an atomic edit to a timeline JSON (add-picture, add-bw-fade, add-question, cut-range, color, audio)")
+    ed_sub = p_ed.add_subparsers(dest="edit_action", required=True)
+
+    p_ep = ed_sub.add_parser("add-picture", help="Add a floating picture overlay to pictures[]")
+    p_ep.add_argument("--timeline", "-t", required=True)
+    p_ep.add_argument("--path", "-p", required=True, help="Image file path (.jpg/.png/.webp)")
+    p_ep.add_argument("--start", type=float, required=True, help="Start time in seconds")
+    p_ep.add_argument("--end", type=float, required=True, help="End time in seconds")
+    p_ep.add_argument("--layout", default=None, choices=sorted(PICTURE_LAYOUT_PRESETS.keys()))
+    p_ep.add_argument("--x-pct", type=float, default=None)
+    p_ep.add_argument("--y-pct", type=float, default=None)
+    p_ep.add_argument("--width-pct", type=float, default=None)
+    p_ep.add_argument("--max-height-pct", type=float, default=None)
+    p_ep.add_argument("--caption", default=None)
+    p_ep.add_argument("--animation", default=None, choices=["pop_in", "fade", "slide_down", "drop_from_top", "slide_up", "slide_left", "slide_right", "zoom_in"])
+    p_ep.add_argument("--frame-style", default=None, choices=["card", "clean", "border", "polaroid", "glass"])
+    p_ep.add_argument("--tilt", type=float, default=None)
+    p_ep.add_argument("--dim-background", type=float, default=None)
+    p_ep.add_argument("--ken-burns", default=None, help="'in', 'out', or float e.g. 0.06")
+    p_ep.add_argument("--z-order", default=None, choices=["below_subtitles", "above_subtitles"])
+    p_ep.set_defaults(func=cmd_edit)
+
+    p_eb = ed_sub.add_parser("add-bw-fade", help="Add a timed B&W color fade or intro/outro B&W fade")
+    p_eb.add_argument("--timeline", "-t", required=True)
+    p_eb.add_argument("--start", type=float, default=None)
+    p_eb.add_argument("--end", type=float, default=None)
+    p_eb.add_argument("--mode", default="to_bw_and_back", choices=["color_to_bw", "bw_to_color", "to_bw_and_back", "full"])
+    p_eb.add_argument("--style", default="cinema", choices=list(BW_STYLES))
+    p_eb.add_argument("--fade-in", type=float, default=None)
+    p_eb.add_argument("--fade-out", type=float, default=None)
+    p_eb.add_argument("--intensity", type=float, default=1.0)
+    p_eb.add_argument("--contrast", type=float, default=None)
+    p_eb.add_argument("--vignette", type=float, default=None)
+    p_eb.add_argument("--hold-after", action="store_true")
+    p_eb.add_argument("--no-hold-after", action="store_true")
+    p_eb.add_argument("--after-subtitles", action="store_true")
+    p_eb.add_argument("--intro", type=float, default=None, help="Set top-level bw_fade_in_sec")
+    p_eb.add_argument("--outro", type=float, default=None, help="Set top-level bw_fade_out_sec")
+    p_eb.set_defaults(func=cmd_edit)
+
+    p_eq = ed_sub.add_parser("add-question", help="Add an on-screen typewriter question + voice mute + keyboard SFX")
+    p_eq.add_argument("--timeline", "-t", required=True)
+    p_eq.add_argument("--start", type=float, required=True)
+    p_eq.add_argument("--end", type=float, required=True)
+    p_eq.add_argument("--text", required=True)
+    p_eq.add_argument("--y-pct", type=float, default=None)
+    p_eq.add_argument("--font", default=None)
+    p_eq.add_argument("--size", type=int, default=None)
+    p_eq.set_defaults(func=cmd_edit)
+
+    p_ec = ed_sub.add_parser("cut-range", help="Ripple-cut a timeline range [start, end] and shift all downstream overlays/subtitles")
+    p_ec.add_argument("--timeline", "-t", required=True)
+    p_ec.add_argument("--start", type=float, required=True)
+    p_ec.add_argument("--end", type=float, required=True)
+    p_ec.set_defaults(func=cmd_edit)
+
+    p_ecl = ed_sub.add_parser("color", help="Update global or per-clip color_adjust sliders or apply a quick mood preset")
+    p_ecl.add_argument("--timeline", "-t", required=True)
+    p_ecl.add_argument("--set", nargs="*", default=None, help="Key=value pairs, e.g. temperature=-12 contrast=10 bloom=14")
+    p_ecl.add_argument("--quick-preset", default=None, choices=sorted(COLOR_QUICK_PRESETS.keys()))
+    p_ecl.add_argument("--clip", type=int, default=None, help="Optional clip index for per-clip override")
+    p_ecl.add_argument("--reset", action="store_true", help="Clear color_adjust overrides")
+    p_ecl.set_defaults(func=cmd_edit)
+
+    p_ea = ed_sub.add_parser("audio", help="Update voice_enhance, loudnorm, or background music")
+    p_ea.add_argument("--timeline", "-t", required=True)
+    p_ea.add_argument("--voice", default=None, help="'dji_studio', 'subtle', or 'false'")
+    p_ea.add_argument("--loudnorm", default=None, help="'true' or 'false'")
+    p_ea.add_argument("--music", default=None, help="Path to background music file")
+    p_ea.add_argument("--music-volume", type=float, default=None)
+    p_ea.add_argument("--duck", default=None, help="'true' or 'false'")
+    p_ea.set_defaults(func=cmd_edit)
+
+    # schema (universal ~350-token self-describing cheat sheet for any LLM)
+    p_sc = sub.add_parser("schema", help="Print a compact self-describing cheat sheet of all commands, presets, transitions, and options for any LLM")
+    p_sc.add_argument("--text", action="store_true", help="Output ultra-compact plain text instead of JSON")
+    p_sc.set_defaults(func=cmd_schema)
 
     # transcribe
     p_tr = sub.add_parser("transcribe", help="Transcribe Romanian speech from video or Timeline JSON into subtitles & .srt")
@@ -2672,6 +3187,7 @@ def build_parser():
     p_ren.add_argument("--cover", action="store_true", help="Also export an Instagram cover thumbnail (_cover.jpg)")
     p_ren.add_argument("--around", type=float, default=None, help="Fast slice render centered at timestamp in seconds (e.g. --around 8.0)")
     p_ren.add_argument("--window", type=float, default=2.5, help="Total slice window duration in seconds when --around is set (default 2.5)")
+    p_ren.add_argument("--verbose", action="store_true", help="Print full verbose telemetry & validation JSON to stdout (saved to exports/<name>_render_report.json either way)")
     p_ren.add_argument(
         "--quality-profile",
         default=None,

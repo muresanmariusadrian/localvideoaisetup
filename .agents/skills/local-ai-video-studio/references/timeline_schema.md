@@ -13,6 +13,9 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 | `color_grade` | string | `"none"` | Keep `"none"` for pure Sony S-Cinetone |
 | `color_adjust` | object | `{}` | `temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); `denoise` (`1..50` chroma-only, `>50` light luma), `sharpen` (`0..100` luma-only), `dehaze` (`0..100`); cinema look: `bloom` (`0..100`, Pro-Mist glow), `halation` (`0..100`), `vignette` (`0..100`, optional `vignette_midpoint`), `film_grain` (`0..100` animated luma-only 35mm grain), `lut_path` + `lut_strength` (`0..100`, 3D `.cube` LUT), `shadow_tint` / `highlight_tint` (`"cool_slate"`, `"cool_teal"`, `"emerald_subtle"`, `"warm_espresso"`, `"warm_cream"`, `"warm_gold"`, `"#RRGGBB"`, or `{"color":...,"strength":...}`) with `shadow_tint_strength` / `highlight_tint_strength`. Pass `{}` to clear preset defaults. |
 | `fade_in_sec` / `fade_out_sec` | float | `0.0` | Smooth S-curve cinema fade-in/out from/to black |
+| `bw_fade_in_sec` / `bw_fade_out_sec` | float | `0.0` | Smooth S-curve intro B&W-to-color bloom (`bw_fade_in_sec`) / outro color-to-B&W fade (`bw_fade_out_sec`). Optional `bw_style`: `"cinema"` (default), `"neutral"`, `"noir"`, `"silver"`, `"sepia"`. |
+| `color_fades` | array | `[]` | Timed B&W color fade moments: `[{"start_sec": 3.0, "end_sec": 7.0, "mode": "to_bw_and_back"\|"color_to_bw"\|"bw_to_color", "fade_in_sec": 0.6, "fade_out_sec": 0.6, "bw_style": "cinema", "intensity": 1.0, "contrast": 0, "vignette": 0, "hold_after": false, "after_subtitles": false}]` |
+| `pictures` | array | `[]` | First-class picture overlays (alias `image_overlays[]`) with EXIF auto-orientation & smart bounding: `[{"path": "photo.jpg", "start_sec": 2.0, "end_sec": 6.0, "layout": "top_card"\|"center_showcase"\|"pip_top_right"\|"pip_top_left"\|"pip_bottom_right"\|"pip_bottom_left"\|"split_top"\|"polaroid"\|"fullscreen", "x_pct": 50, "y_pct": 24, "width_pct": 78, "max_height_pct": 38, "aspect_ratio": "4:5", "fit_mode": "contain"\|"cover", "frame_style": "card"\|"clean"\|"border"\|"polaroid"\|"glass", "border_px": 0, "border_color": "#FFFFFF", "tilt_deg": 0, "caption": "...", "dim_background": 0.0, "animation": "pop_in"\|"fade"\|"slide_down"\|"slide_up"\|"slide_left"\|"slide_right"\|"zoom_in", "ken_burns": "in"\|"out", "z_order": "below_subtitles"\|"above_subtitles"}]` |
 | `loudnorm` | bool | `true` | Normalizes master stereo audio to `-14 LUFS` / `-1.5 dBTP` |
 | `voice_enhance` | bool/str | `false` | Optional FFmpeg studio voice chain for DJI Mic Mini 2 before `loudnorm`: `true` / `"dji_studio"` (80Hz highpass, warmth + presence EQ, room-mud cut, gentle de-esser, 2.4:1 compressor) or `"subtle"` |
 | `stabilize` | bool/str/obj | `false` | Cinema L1 Optimal-Path optical stabilization (`true`/`"cinema"` = `1.10×`, `"gentle"` = `1.06×`, `"strong"` = `1.14×`, `"tripod"` = `1.12×` lock-down, or `{"mode":"cinema","crop_scale":1.10}`). Can also be set per clip. |
@@ -35,7 +38,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 ## Clip Object (`clips[]`)
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `path` | string | *(required)* | Path to Sony `.MP4` / `.MOV` |
+| `path` | string | *(required)* | Path to Sony `.MP4` / `.MOV` or still photo cutaway (`.jpg`/`.png`/`.webp` with EXIF auto-orientation) |
 | `start_sec` | float | `0.0` | Trim in-point (seconds in source) |
 | `duration_sec` | float | full | Trimmed source duration (seconds) |
 | `speed` | float | `1.0` | `0.5` on 50fps clip → true optical 25fps slow-motion |
@@ -45,8 +48,9 @@ Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output
 | `volume` / `mute` | float/bool | `1.0` / `false` | Clip audio gain (`0.0..1.5`) |
 | `fit_mode` | string | `"smart_crop"` | `"smart_crop"`, `"blur_pad"`, `"contain"` |
 | `focus_xy` | `[x,y]`/`"auto"` | `"auto"` | Normalized focal center |
-| `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
+| `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"bw_fade"` (`0.65s` color→B&W dissolve→color), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
 | `color_adjust` | object | *(inherits global)* | Optional per-clip tone override |
+| `bw_fade` | str/obj | *(none)* | Optional per-clip B&W color fade: `"to_bw"`, `"from_bw"`, `"in_out"`, `"full"`, or `{"mode":"color_to_bw"\|"bw_to_color"\|"to_bw_and_back","fade_in_sec":0.6,"fade_out_sec":0.6,"bw_style":"cinema","intensity":1.0}` |
 | `stabilize` | bool/str/obj | *(inherits global)* | Optional per-clip Cinema L1 optical stabilization (`"cinema"`, `"gentle"`, `"strong"`, `"tripod"`, or `{"mode":"cinema","crop_scale":1.10}`) |
 | `motion_blur` | bool/str/obj | *(inherits global)* | Optional per-clip optical-flow motion blur (`"subtle"`, `"cinema"`, `"strong"`, `"dreamy"`, or `{"shutter_angle":180,"samples":9,"quality":"cinema","occlusion_guard":true}`) |
 | `layers` | array | `[]` | Multi-clone / masked video layers stacked on top of this base clip in lockstep. Each layer: `{"path":"...", "start_sec":0, "delay_sec":0.0, "hold_first_frame":true, "hold_last_frame":true, "mask":"center_third" \| {"type":"vertical_strip"\|"horizontal_strip"\|"rect"\|"polygon"\|"ellipse"\|"ai_subject", "x_range":[0.33,0.67], "feather_px":28}, "auto_align":true, "match_exposure":true, "mute":true}`. Presets: `"left_third"`, `"center_third"`, `"right_third"`, `"left_half"`, `"right_half"`, `"top_half"`, `"bottom_half"`, `"ai_subject"` (cached BiRefNet foreground matting). |

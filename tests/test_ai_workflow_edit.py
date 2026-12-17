@@ -1,0 +1,162 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import tracemalloc
+import unittest
+import cv2
+import numpy as np
+from PIL import Image
+
+SCRIPTS_DIR = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", ".agents", "skills", "local-ai-video-studio", "scripts")
+)
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from ai_workflow import (
+    edit_add_bw_fade,
+    edit_add_picture,
+    edit_add_question,
+    edit_audio_settings,
+    edit_color_adjust,
+    edit_ripple_cut_range,
+)
+
+
+def _write_clip(path, w=360, h=640, fps=25, duration_sec=6.0):
+    wr = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+    frm = np.full((h, w, 3), (70, 130, 190), dtype=np.uint8)
+    for _ in range(int(round(fps * duration_sec))):
+        wr.write(frm)
+    wr.release()
+
+
+class TestAtomicEditCommands(unittest.TestCase):
+    def test_add_picture_bw_fade_question_color_audio(self):
+        tl = {
+            "preset": "alexandra_reel",
+            "clips": [{"path": "a.mp4", "start_sec": 0.0, "duration_sec": 10.0}],
+        }
+        r1 = edit_add_picture(tl, "photo.jpg", 2.0, 5.0, layout="polaroid", caption="Cluj", ken_burns="in")
+        self.assertEqual(r1["picture_count"], 1)
+        self.assertEqual(tl["pictures"][0]["layout"], "polaroid")
+
+        r2 = edit_add_bw_fade(tl, start_sec=6.0, end_sec=9.0, mode="to_bw_and_back", bw_style="noir", intro_sec=0.5)
+        self.assertEqual(tl["bw_fade_in_sec"], 0.5)
+        self.assertEqual(len(tl["color_fades"]), 1)
+        self.assertEqual(tl["color_fades"][0]["bw_style"], "noir")
+
+        r3 = edit_add_question(tl, 0.4, 2.5, "Ce facem pentru imunitate?")
+        self.assertEqual(r3["question_count"], 1)
+
+        r4 = edit_color_adjust(tl, quick_preset="warm", set_pairs=["bloom=14", "contrast=12"])
+        self.assertEqual(r4["color_adjust"]["temperature"], 14)
+        self.assertEqual(r4["color_adjust"]["bloom"], 14)
+        self.assertEqual(r4["color_adjust"]["contrast"], 12)
+
+        r5 = edit_color_adjust(tl, set_pairs=["saturation=-20"], clip_index=0)
+        self.assertEqual(r5["scope"], "clips[0]")
+        self.assertEqual(tl["clips"][0]["color_adjust"]["saturation"], -20)
+
+        r6 = edit_audio_settings(tl, voice_enhance="dji_studio", loudnorm="true", music_path="bg.mp3", music_volume=0.25)
+        self.assertEqual(tl["voice_enhance"], "dji_studio")
+        self.assertEqual(tl["audio"]["volume"], 0.25)
+        self.assertIn("audio.volume=0.25", r6["changes"])
+
+    def test_ripple_cut_splits_clip_and_shifts_all_downstream_tracks(self):
+        tl = {
+            "clips": [{"path": "a.mp4", "start_sec": 10.0, "duration_sec": 10.0, "speed": 1.0}],
+            "subtitles": [
+                {"start_sec": 0.5, "end_sec": 2.0, "text": "Before"},
+                {"start_sec": 3.5, "end_sec": 4.5, "text": "Inside cut -> drop"},
+                {"start_sec": 7.0, "end_sec": 9.0, "text": "After -> shift -2s"},
+            ],
+            "pictures": [
+                {"path": "p.jpg", "start_sec": 6.5, "end_sec": 8.5, "layout": "top_card"},
+            ],
+            "color_fades": [
+                {"start_sec": 7.5, "end_sec": 9.5, "mode": "to_bw_and_back"},
+            ],
+        }
+        # Cut [3.0, 5.0] (2.0s) out of the middle of the 10s clip
+        res = edit_ripple_cut_range(tl, 3.0, 5.0)
+        self.assertEqual(res["removed_sec"], 2.0)
+        self.assertEqual(len(tl["clips"]), 2)
+        # Left clip: src 10.0, dur 3.0; Right clip: src 15.0, dur 5.0
+        self.assertAlmostEqual(tl["clips"][0]["start_sec"], 10.0, places=3)
+        self.assertAlmostEqual(tl["clips"][0]["duration_sec"], 3.0, places=3)
+        self.assertAlmostEqual(tl["clips"][1]["start_sec"], 15.0, places=3)
+        self.assertAlmostEqual(tl["clips"][1]["duration_sec"], 5.0, places=3)
+
+        # Subtitles: middle dropped, downstream shifted by -2.0s
+        self.assertEqual(len(tl["subtitles"]), 2)
+        self.assertEqual(tl["subtitles"][0]["text"], "Before")
+        self.assertAlmostEqual(tl["subtitles"][1]["start_sec"], 5.0, places=3)
+        self.assertAlmostEqual(tl["subtitles"][1]["end_sec"], 7.0, places=3)
+
+        # Pictures & color_fades shifted by -2.0s
+        self.assertAlmostEqual(tl["pictures"][0]["start_sec"], 4.5, places=3)
+        self.assertAlmostEqual(tl["pictures"][0]["end_sec"], 6.5, places=3)
+        self.assertAlmostEqual(tl["color_fades"][0]["start_sec"], 5.5, places=3)
+        self.assertAlmostEqual(tl["color_fades"][0]["end_sec"], 7.5, places=3)
+
+    def test_cli_edit_chain_and_check_strict(self):
+        cli_script = os.path.join(SCRIPTS_DIR, "video_studio_cli.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid = os.path.join(tmpdir, "v.mp4")
+            pic = os.path.join(tmpdir, "p.jpg")
+            _write_clip(vid, duration_sec=6.0)
+            Image.new("RGB", (300, 300), (200, 80, 60)).save(pic)
+
+            tl_path = os.path.join(tmpdir, "reel.json")
+            with open(tl_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "preset": "alexandra_reel",
+                        "subtitles": [{"start_sec": 4.0, "end_sec": 5.5, "text": "După tăietură"}],
+                        "clips": [{"path": vid, "start_sec": 0.0, "duration_sec": 6.0}],
+                    },
+                    f,
+                )
+
+            cmds = [
+                ["edit", "add-picture", "-t", tl_path, "-p", pic, "--start", "3.0", "--end", "5.0", "--layout", "polaroid", "--caption", "Test"],
+                ["edit", "add-bw-fade", "-t", tl_path, "--start", "0.5", "--end", "1.5", "--mode", "to_bw_and_back"],
+                ["edit", "cut-range", "-t", tl_path, "--start", "1.8", "--end", "2.8"],
+                ["edit", "color", "-t", tl_path, "--quick-preset", "cinema", "--set", "temperature=-8"],
+                ["edit", "audio", "-t", tl_path, "--voice", "dji_studio"],
+                ["check", "-t", tl_path, "--strict"],
+            ]
+            for c in cmds:
+                r = subprocess.run([sys.executable, cli_script] + c, capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, f"Command {c} failed:\nSTDOUT:{r.stdout}\nSTDERR:{r.stderr}")
+
+            with open(tl_path, "r", encoding="utf-8") as f:
+                final_tl = json.load(f)
+            # Picture shifted from 3.0-5.0 -> 2.0-4.0 after cutting [1.8, 2.8]
+            self.assertAlmostEqual(final_tl["pictures"][0]["start_sec"], 2.0, places=2)
+            self.assertAlmostEqual(final_tl["subtitles"][0]["start_sec"], 3.0, places=2)
+
+    def test_cpu_and_memory_efficiency_large_ripple_cut(self):
+        tl = {
+            "clips": [{"path": "a.mp4", "start_sec": i * 5.0, "duration_sec": 5.0} for i in range(100)],
+            "subtitles": [{"start_sec": i * 0.5, "end_sec": i * 0.5 + 0.4, "text": f"Sub {i}"} for i in range(1000)],
+            "pictures": [{"path": "p.jpg", "start_sec": i * 10.0, "end_sec": i * 10.0 + 3.0} for i in range(50)],
+        }
+        tracemalloc.start()
+        t0 = time.perf_counter()
+        res = edit_ripple_cut_range(tl, 50.0, 75.0)
+        ms = (time.perf_counter() - t0) * 1000.0
+        _, peak_b = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        self.assertEqual(res["removed_sec"], 25.0)
+        self.assertLess(ms, 20.0, f"Ripple cut took {ms:.2f}ms")
+        self.assertLess(peak_b / 1024.0, 1024.0, f"Peak RAM {peak_b/1024:.1f}KB")
+
+
+if __name__ == "__main__":
+    unittest.main()
