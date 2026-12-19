@@ -498,6 +498,16 @@ def build_auto_draft_timeline(
 # ITEM 2: LOCAL VISUAL SCENE & FOLDER INDEXER (LOW-RAM KEYFRAME SEEKING)
 # ==============================================================================
 
+def _classify_visual_tags(thumb_bgr, luma, motion_val=0.0):
+    """Classifies compact B-roll mood tags: tone (warm/neutral/cool), brightness (dark/balanced/bright), motion (static/moving)."""
+    b_m, _g_m, r_m = thumb_bgr.mean(axis=(0, 1))
+    warmth = float(r_m - b_m)
+    tone = "warm" if warmth >= 12.0 else ("cool" if warmth <= -12.0 else "neutral")
+    brightness = "dark" if float(luma) < 75.0 else ("bright" if float(luma) > 170.0 else "balanced")
+    motion = "moving" if float(motion_val) >= 7.0 else "static"
+    return tone, brightness, motion
+
+
 def _analyze_thumb_metrics(thumb_bgr, prev_gray=None):
     """Computes fast local CV metrics on a small thumbnail (luma, sharpness, motion, face_xy)."""
     import cv2
@@ -680,8 +690,9 @@ def build_visual_clip_index(
 
 
 def build_folder_visual_index(folder_path, contact_sheet_path, max_clips=32):
-    """Scans a directory of raw video clips locally, extracts 1 hero frame + lightweight metadata
-    per clip into a single combined folder contact sheet, and returns a token-lean clip table."""
+    """Scans a directory of raw video clips locally, extracts hero + motion probe frames
+    and lightweight mood tags (tone, brightness, motion) into a single folder contact sheet."""
+    from concurrent.futures import ThreadPoolExecutor
     import cv2
     import numpy as np
     from media_ingest import VIDEO_EXTS, inspect_media
@@ -706,25 +717,26 @@ def build_folder_visual_index(folder_path, contact_sheet_path, max_clips=32):
         }
 
     tile_w, tile_h = 300, 300  # Uniform square letterboxed tiles handle mixed 9:16 + 16:9 folders cleanly
-    tiles = []
-    clip_rows = []
-    compact_lines = []
 
-    for idx, fpath in enumerate(files):
+    def _index_one(item):
+        idx, fpath = item
         try:
             meta = inspect_media(fpath, detect_focus=False)
         except Exception:
-            continue
+            return None
 
         cap = cv2.VideoCapture(fpath)
         hero_tile = np.full((tile_h, tile_w, 3), 18, dtype=np.uint8)
-        metrics = {"luma": 0.0, "sharpness": 0.0, "has_face": False, "focus_xy": [0.5, 0.42]}
+        metrics = {"luma": 0.0, "sharpness": 0.0, "motion": 0.0, "has_face": False, "focus_xy": [0.5, 0.42]}
+        tone, brightness, motion_tag = "neutral", "balanced", "static"
         try:
             if cap.isOpened():
                 total_f = max(int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
-                cap.set(cv2.CAP_PROP_POS_FRAMES, int(total_f * 0.25))
+                f0 = int(total_f * 0.25)
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
                 ok, frame = cap.read()
                 if not ok or frame is None:
+                    f0 = 0
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     ok, frame = cap.read()
                 if ok and frame is not None:
@@ -734,10 +746,24 @@ def build_folder_visual_index(folder_path, contact_sheet_path, max_clips=32):
                     rh = max(2, int(round(fh * sc)))
                     small = cv2.resize(frame, (rw, rh), interpolation=cv2.INTER_AREA)
                     del frame
-                    metrics, _ = _analyze_thumb_metrics(small)
+                    metrics, gray0 = _analyze_thumb_metrics(small)
                     ox = (tile_w - rw) // 2
                     oy = 28 + ((tile_h - 28) - rh) // 2
                     hero_tile[oy:oy + rh, ox:ox + rw] = small
+
+                    # Probe a second keyframe (~55% into clip) to distinguish static vs moving B-roll
+                    motion_val = 0.0
+                    f1 = int(total_f * 0.55)
+                    if f1 > f0:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, f1)
+                        ok2, frame2 = cap.read()
+                        if ok2 and frame2 is not None:
+                            small2 = cv2.resize(frame2, (rw, rh), interpolation=cv2.INTER_AREA)
+                            del frame2
+                            gray1 = cv2.cvtColor(small2, cv2.COLOR_BGR2GRAY)
+                            motion_val = float(cv2.absdiff(gray1, gray0).mean())
+                    metrics["motion"] = round(motion_val, 1)
+                    tone, brightness, motion_tag = _classify_visual_tags(small, metrics["luma"], motion_val)
         finally:
             cap.release()
 
@@ -747,10 +773,11 @@ def build_folder_visual_index(folder_path, contact_sheet_path, max_clips=32):
         ori = "V" if meta.get("orientation") == "vertical" else "H"
         aud = "A" if meta.get("has_audio") else "S"
         face = "F" if metrics["has_face"] else "-"
-        label = f"#{idx} {fn[:14]} {dur:.1f}s {ori}/{aud}/{face}"
-        tiles.append(_draw_index_tile_header(hero_tile, label, has_face=metrics["has_face"], is_best_cover=False))
+        mood_code = f"{tone[0].upper()}/{brightness[0].upper()}/{motion_tag[0].upper()}"
+        label = f"#{idx} {fn[:11]} {dur:.1f}s {ori}{aud}{face} {mood_code}"
+        tile = _draw_index_tile_header(hero_tile, label, has_face=metrics["has_face"], is_best_cover=False)
 
-        clip_rows.append({
+        row = {
             "index": idx,
             "filename": fn,
             "path": os.path.abspath(fpath).replace("\\", "/"),
@@ -761,12 +788,30 @@ def build_folder_visual_index(folder_path, contact_sheet_path, max_clips=32):
             "has_face": bool(metrics["has_face"]),
             "luma": metrics["luma"],
             "sharpness": metrics["sharpness"],
+            "motion_score": metrics["motion"],
+            "tone": tone,
+            "brightness": brightness,
+            "motion": motion_tag,
             "focus_xy": metrics["focus_xy"],
-        })
-        compact_lines.append(
+        }
+        line = (
             f"#{idx} {fn} ({dur:.1f}s, {meta.get('width')}x{meta.get('height')}@{fps:.0f}p, "
-            f"{'audio' if meta.get('has_audio') else 'silent'}, {'face' if metrics['has_face'] else 'broll'}, L:{int(metrics['luma'])})"
+            f"{'audio' if meta.get('has_audio') else 'silent'}, {'face' if metrics['has_face'] else 'broll'}, "
+            f"{tone}/{brightness}/{motion_tag})"
         )
+        return (idx, tile, row, line)
+
+    workers = min(4, max(1, len(files)))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            indexed = [r for r in ex.map(_index_one, enumerate(files)) if r is not None]
+    else:
+        indexed = [r for r in (_index_one(x) for x in enumerate(files)) if r is not None]
+    indexed.sort(key=lambda x: x[0])
+
+    tiles = [x[1] for x in indexed]
+    clip_rows = [x[2] for x in indexed]
+    compact_lines = [x[3] for x in indexed]
 
     sheet_out = None
     if tiles:

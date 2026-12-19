@@ -143,6 +143,41 @@ class TestVisualSceneAndFolderIndexer(unittest.TestCase):
             self.assertLess(peak_bytes / (1024 * 1024), 12.0, f"Peak RAM {peak_bytes/(1024*1024):.2f}MB (expected <12MB)")
             self.assertLess(elapsed_ms, 4000.0, f"Visual index took {elapsed_ms:.0f}ms")
 
+    def test_folder_visual_index_tone_brightness_and_motion_tags(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Warm dark static clip (BGR: low B, high R)
+            warm_p = os.path.join(tmpdir, "A_warm_dark_static.mp4")
+            wr = cv2.VideoWriter(warm_p, cv2.VideoWriter_fourcc(*"mp4v"), 25, (320, 180))
+            frm_warm = np.full((180, 320, 3), (20, 45, 95), dtype=np.uint8)
+            for _ in range(50):
+                wr.write(frm_warm)
+            wr.release()
+
+            # Cool bright moving clip (BGR: high B, lower R, moving bar across bright frame)
+            cool_p = os.path.join(tmpdir, "B_cool_bright_moving.mp4")
+            wr2 = cv2.VideoWriter(cool_p, cv2.VideoWriter_fourcc(*"mp4v"), 25, (320, 180))
+            for i in range(50):
+                frm = np.full((180, 320, 3), (248, 220, 195), dtype=np.uint8)
+                x0 = (i * 14) % 220
+                frm[:, x0:x0 + 90] = (180, 150, 125) if i < 25 else (255, 240, 225)
+                wr2.write(frm)
+            wr2.release()
+
+            sheet = os.path.join(tmpdir, "folder_tags.jpg")
+            res = build_folder_visual_index(tmpdir, sheet)
+            self.assertEqual(res["clip_count"], 2)
+            self.assertTrue(os.path.exists(sheet))
+
+            c0, c1 = res["clips"][0], res["clips"][1]
+            self.assertEqual(c0["tone"], "warm")
+            self.assertEqual(c0["brightness"], "dark")
+            self.assertEqual(c0["motion"], "static")
+            self.assertEqual(c1["tone"], "cool")
+            self.assertEqual(c1["brightness"], "bright")
+            self.assertEqual(c1["motion"], "moving")
+            self.assertIn("warm/dark/static", res["clips_summary"][0])
+            self.assertIn("cool/bright/moving", res["clips_summary"][1])
+
 
 if __name__ == "__main__":
     unittest.main()
