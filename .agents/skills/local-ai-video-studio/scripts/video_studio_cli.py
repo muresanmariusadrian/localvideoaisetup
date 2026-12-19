@@ -97,6 +97,10 @@ from ai_workflow import (
     edit_add_bw_fade,
     edit_add_question,
     edit_ripple_cut_range,
+    edit_cut_phrase,
+    edit_zoom_phrase,
+    edit_broll_phrase,
+    edit_hook_phrase,
     edit_color_adjust,
     edit_audio_settings,
     build_studio_schema,
@@ -752,6 +756,24 @@ def cmd_edit(args):
         )
     elif action == "cut-range":
         res = edit_ripple_cut_range(tl, args.start, args.end, inspect_fn=inspect_media)
+    elif action == "cut-phrase":
+        res = edit_cut_phrase(tl, args.phrase, pad_sec=args.pad, inspect_fn=inspect_media)
+    elif action == "zoom-phrase":
+        res = edit_zoom_phrase(tl, args.phrase, scale=args.scale, mode=args.mode)
+    elif action == "broll-phrase":
+        res = edit_broll_phrase(
+            tl,
+            phrase=args.phrase,
+            path=args.path,
+            layout=args.layout,
+            source_start_sec=args.source_start,
+            speed=args.speed,
+            volume=args.volume,
+            fade_in_sec=args.fade_in,
+            fade_out_sec=args.fade_out,
+        )
+    elif action == "hook-phrase":
+        res = edit_hook_phrase(tl, args.phrase, pad_sec=args.pad, transition=args.transition, inspect_fn=inspect_media)
     elif action == "color":
         res = edit_color_adjust(
             tl,
@@ -3241,6 +3263,38 @@ def build_parser():
     p_ec.add_argument("--start", type=float, required=True)
     p_ec.add_argument("--end", type=float, required=True)
     p_ec.set_defaults(func=cmd_edit)
+
+    p_ecp = ed_sub.add_parser("cut-phrase", help="Transcript-native ripple cut: remove spoken phrase by quoting its words")
+    p_ecp.add_argument("--timeline", "-t", required=True)
+    p_ecp.add_argument("--phrase", required=True, help="Spoken words to cut (diacritic-insensitive Romanian/English)")
+    p_ecp.add_argument("--pad", type=float, default=0.05, help="Optional trim padding in seconds (default 0.05)")
+    p_ecp.set_defaults(func=cmd_edit)
+
+    p_ezp = ed_sub.add_parser("zoom-phrase", help="Transcript-native punch-in zoom synced to a spoken phrase")
+    p_ezp.add_argument("--timeline", "-t", required=True)
+    p_ezp.add_argument("--phrase", required=True, help="Spoken words to emphasize with a punch-in zoom")
+    p_ezp.add_argument("--scale", type=float, default=1.28, help="Zoom scale factor (default 1.28)")
+    p_ezp.add_argument("--mode", default="smooth", choices=["smooth", "cut"])
+    p_ezp.set_defaults(func=cmd_edit)
+
+    p_ebp = ed_sub.add_parser("broll-phrase", help="Transcript-native B-roll overlay synced to a spoken phrase")
+    p_ebp.add_argument("--timeline", "-t", required=True)
+    p_ebp.add_argument("--phrase", required=True, help="Spoken words to cover with moving B-roll")
+    p_ebp.add_argument("--path", "-p", required=True, help="B-roll video file path (.mp4/.mov)")
+    p_ebp.add_argument("--layout", default="fullscreen", choices=list(BROLL_LAYOUTS))
+    p_ebp.add_argument("--source-start", type=float, default=0.0)
+    p_ebp.add_argument("--speed", type=float, default=1.0)
+    p_ebp.add_argument("--volume", type=float, default=0.0)
+    p_ebp.add_argument("--fade-in", type=float, default=0.20)
+    p_ebp.add_argument("--fade-out", type=float, default=0.20)
+    p_ebp.set_defaults(func=cmd_edit)
+
+    p_ehp = ed_sub.add_parser("hook-phrase", help="Transcript-native viral hook: copy a spoken phrase to t=0.0 and shift timeline")
+    p_ehp.add_argument("--timeline", "-t", required=True)
+    p_ehp.add_argument("--phrase", required=True, help="Punchy spoken hook to copy to the start of the video")
+    p_ehp.add_argument("--pad", type=float, default=0.12)
+    p_ehp.add_argument("--transition", default="dip_to_black", help="Transition from hook into main video (default dip_to_black)")
+    p_ehp.set_defaults(func=cmd_edit)
 
     p_ecl = ed_sub.add_parser("color", help="Update global or per-clip color_adjust sliders or apply a quick mood preset")
     p_ecl.add_argument("--timeline", "-t", required=True)

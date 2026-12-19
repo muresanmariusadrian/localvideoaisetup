@@ -1653,6 +1653,317 @@ def edit_audio_settings(tl, voice_enhance=None, loudnorm=None, music_path=None, 
 
 
 # ==============================================================================
+# PHASE 4: TRANSCRIPT-NATIVE EDITING (`cut-phrase`, `zoom-phrase`, `broll-phrase`, `hook-phrase`)
+# ==============================================================================
+
+_RO_ASCII_MAP = str.maketrans({
+    "ă": "a", "â": "a", "î": "i", "ș": "s", "ş": "s", "ț": "t", "ţ": "t",
+    "Ă": "a", "Â": "a", "Î": "i", "Ș": "s", "Ş": "s", "Ț": "t", "Ţ": "t",
+})
+
+
+def _norm_ascii_tokens(text):
+    """Diacritic-insensitive lowercase word tokenization for Romanian & English phrase matching."""
+    import re
+    s = str(text or "").translate(_RO_ASCII_MAP).lower()
+    return [t for t in re.findall(r"[a-z0-9]+", s) if t]
+
+
+def _flatten_timeline_words(tl):
+    """Extracts a flat chronological list of {'tok', 'raw', 'start_sec', 'end_sec'} from timeline subtitles[]."""
+    cues = tl.get("subtitles") or []
+    words = []
+    for c in cues:
+        if not isinstance(c, dict):
+            continue
+        c_words = c.get("words")
+        if isinstance(c_words, list) and c_words:
+            for w in c_words:
+                raw = str(w.get("word", "") or "").strip()
+                toks = _norm_ascii_tokens(raw)
+                if not toks:
+                    continue
+                ws = float(w.get("start_sec", c.get("start_sec", 0.0)) or 0.0)
+                we = float(w.get("end_sec", max(ws + 0.1, float(c.get("end_sec", ws + 0.1) or ws + 0.1))) or (ws + 0.1))
+                step = max(we - ws, 0.05) / float(len(toks))
+                for ti, tok in enumerate(toks):
+                    words.append({
+                        "tok": tok,
+                        "raw": raw if ti == 0 else tok,
+                        "start_sec": ws + ti * step,
+                        "end_sec": ws + (ti + 1) * step,
+                    })
+        else:
+            raw_txt = str(c.get("text", "") or "").strip()
+            toks = _norm_ascii_tokens(raw_txt)
+            if not toks:
+                continue
+            cs = float(c.get("start_sec", 0.0) or 0.0)
+            ce = float(c.get("end_sec", cs + 0.5) or (cs + 0.5))
+            step = max(ce - cs, 0.1) / float(len(toks))
+            raw_parts = raw_txt.split()
+            for ti, tok in enumerate(toks):
+                words.append({
+                    "tok": tok,
+                    "raw": raw_parts[ti] if ti < len(raw_parts) else tok,
+                    "start_sec": cs + ti * step,
+                    "end_sec": cs + (ti + 1) * step,
+                })
+    words.sort(key=lambda w: w["start_sec"])
+    return words
+
+
+def find_phrase_in_timeline(tl, phrase, min_score=0.55):
+    """Fuzzy-matches a natural-language spoken phrase against timeline `subtitles[]`
+    (diacritic-insensitive Romanian/English), returning exact {'start_sec', 'end_sec', 'matched_text', 'score'}."""
+    import difflib
+    q_toks = _norm_ascii_tokens(phrase)
+    if not q_toks:
+        raise ValueError("Phrase must contain at least one word.")
+    words = _flatten_timeline_words(tl)
+    if not words:
+        raise ValueError("Timeline contains no subtitles[] to search. Run analyze/draft/transcribe first.")
+
+    q_str = " ".join(q_toks)
+    q_set = set(q_toks)
+    qn = len(q_toks)
+    best = None
+    best_score = -1.0
+
+    min_w = max(1, qn - 1)
+    max_w = min(len(words), qn + 2)
+    word_toks = [w["tok"] for w in words]
+
+    # Ultra-fast O(N) exact token-sequence pass (<1ms on 1,000+ words)
+    for i in range(0, len(word_toks) - qn + 1):
+        if word_toks[i:i + qn] == q_toks:
+            best = (i, i + qn)
+            best_score = 1.03
+            break
+
+    # Fuzzy fallback pass: only run SequenceMatcher on windows sharing at least 1 exact token
+    def _scan(require_token_hit):
+        nonlocal best, best_score
+        for i in range(len(words)):
+            if require_token_hit and q_set.isdisjoint(word_toks[i:min(len(words), i + max_w)]):
+                continue
+            for wlen in range(min_w, max_w + 1):
+                j = i + wlen
+                if j > len(words):
+                    break
+                cand_toks = word_toks[i:j]
+                if require_token_hit and q_set.isdisjoint(cand_toks):
+                    continue
+                cand_str = " ".join(cand_toks)
+                if cand_str == q_str:
+                    best_score = 1.03
+                    best = (i, j)
+                    return
+                seq_r = difflib.SequenceMatcher(None, q_str, cand_str).ratio()
+                overlap = sum(1 for t in q_toks if t in cand_toks) / float(qn)
+                score = 0.65 * seq_r + 0.35 * overlap
+                if wlen == qn:
+                    score += 0.03
+                if score > best_score:
+                    best_score = score
+                    best = (i, j)
+
+    if best is None:
+        _scan(require_token_hit=True)
+    if best_score < float(min_score):
+        _scan(require_token_hit=False)
+
+    if best is None or best_score < float(min_score):
+        sample = " | ".join(str(c.get("text", "")) for c in (tl.get("subtitles") or [])[:6])
+        raise ValueError(
+            f"Phrase '{phrase}' not found in timeline subtitles (best score {best_score:.2f} < {min_score}). "
+            f"First cues: {sample}"
+        )
+
+    i0, i1 = best
+    span = words[i0:i1]
+    return {
+        "start_sec": round(float(span[0]["start_sec"]), 3),
+        "end_sec": round(float(span[-1]["end_sec"]), 3),
+        "matched_text": " ".join(w["raw"] for w in span),
+        "score": round(min(1.0, float(best_score)), 3),
+    }
+
+
+def _shift_timed_list_forward(items, delta_sec):
+    """Shifts all timed overlay/cue dicts forward by +delta_sec."""
+    if not items or delta_sec <= 0.0:
+        return items
+    out = []
+    for item in items:
+        if not isinstance(item, dict) or "start_sec" not in item:
+            out.append(item)
+            continue
+        ni = dict(item)
+        ni["start_sec"] = round(float(ni["start_sec"]) + delta_sec, 3)
+        if "end_sec" in ni and ni["end_sec"] is not None:
+            ni["end_sec"] = round(float(ni["end_sec"]) + delta_sec, 3)
+        if isinstance(ni.get("words"), list):
+            ni["words"] = [
+                {
+                    **w,
+                    "start_sec": round(float(w.get("start_sec", 0.0)) + delta_sec, 3),
+                    "end_sec": round(float(w.get("end_sec", 0.0)) + delta_sec, 3),
+                }
+                for w in ni["words"]
+            ]
+        out.append(ni)
+    return out
+
+
+def edit_cut_phrase(tl, phrase, pad_sec=0.05, inspect_fn=None):
+    """Transcript-native ripple cut: finds spoken `phrase` in subtitles[] and ripple-removes it."""
+    m = find_phrase_in_timeline(tl, phrase)
+    c0 = max(0.0, round(m["start_sec"] - max(0.0, float(pad_sec or 0.0)), 3))
+    c1 = round(m["end_sec"] + max(0.0, float(pad_sec or 0.0)), 3)
+    res = edit_ripple_cut_range(tl, c0, c1, inspect_fn=inspect_fn)
+    res["action"] = "cut_phrase"
+    res["matched_phrase"] = m
+    return res
+
+
+def edit_zoom_phrase(tl, phrase, scale=1.28, mode="smooth"):
+    """Transcript-native punch-in zoom: attaches a `zoom_moments` entry over the exact spoken phrase."""
+    m = find_phrase_in_timeline(tl, phrase)
+    entry = {
+        "start_sec": m["start_sec"],
+        "end_sec": max(m["end_sec"], round(m["start_sec"] + 0.35, 3)),
+        "scale": round(max(1.05, min(2.0, float(scale or 1.28))), 3),
+        "mode": str(mode or "smooth").strip().lower(),
+    }
+    zm = list(tl.get("zoom_moments") or [])
+    zm.append(entry)
+    zm.sort(key=lambda z: float(z.get("start_sec", 0.0)))
+    tl["zoom_moments"] = zm
+    return {"status": "ok", "action": "zoom_phrase", "matched_phrase": m, "added": entry, "zoom_count": len(zm)}
+
+
+def edit_broll_phrase(
+    tl,
+    phrase,
+    path,
+    layout="fullscreen",
+    source_start_sec=0.0,
+    speed=1.0,
+    volume=0.0,
+    fade_in_sec=0.20,
+    fade_out_sec=0.20,
+):
+    """Transcript-native B-roll cutaway: overlays moving video B-roll synced to the exact spoken phrase."""
+    m = find_phrase_in_timeline(tl, phrase)
+    end_s = max(m["end_sec"], round(m["start_sec"] + 0.50, 3))
+    res = edit_add_broll(
+        tl,
+        path=path,
+        start_sec=m["start_sec"],
+        end_sec=end_s,
+        source_start_sec=source_start_sec,
+        speed=speed,
+        layout=layout,
+        fade_in_sec=fade_in_sec,
+        fade_out_sec=fade_out_sec,
+        volume=volume,
+    )
+    res["action"] = "broll_phrase"
+    res["matched_phrase"] = m
+    return res
+
+
+def edit_hook_phrase(tl, phrase, pad_sec=0.12, transition="dip_to_black", inspect_fn=None):
+    """Transcript-native viral Reel hook: copies the clip segment speaking `phrase` to the very start
+    of the timeline (t=0.0) and cleanly shifts all downstream overlays & subtitles forward."""
+    m = find_phrase_in_timeline(tl, phrase)
+    h0 = max(0.0, m["start_sec"] - max(0.0, float(pad_sec or 0.0)))
+    h1 = m["end_sec"] + max(0.0, float(pad_sec or 0.0))
+    clips = tl.get("clips") or []
+    if not clips:
+        raise ValueError("Timeline has no clips.")
+
+    # Locate the clip covering the midpoint of [h0, h1]
+    mid = 0.5 * (h0 + h1)
+    cursor = 0.0
+    target_clip = None
+    target_tl_a = 0.0
+    target_tl_b = 0.0
+    for c in clips:
+        speed = max(float(c.get("speed", 1.0) or 1.0), 0.1)
+        src_start = max(0.0, float(c.get("start_sec", 0.0) or 0.0))
+        raw_dur = c.get("duration_sec", None)
+        if raw_dur is not None:
+            src_dur = float(raw_dur)
+        elif inspect_fn and c.get("path") and os.path.exists(str(c["path"])):
+            meta = inspect_fn(str(c["path"]), detect_focus=False)
+            src_dur = max(float(meta.get("duration_sec", 2.5)) - src_start, 0.2)
+        else:
+            src_dur = 2.5
+        tl_a = cursor
+        tl_b = cursor + src_dur / speed
+        cursor = tl_b
+        if tl_a <= mid <= tl_b:
+            target_clip = c
+            target_tl_a, target_tl_b = tl_a, tl_b
+            break
+
+    if target_clip is None:
+        target_clip = clips[0]
+        target_tl_a, target_tl_b = 0.0, max(h1, 1.0)
+
+    speed = max(float(target_clip.get("speed", 1.0) or 1.0), 0.1)
+    clamped_a = max(target_tl_a, h0)
+    clamped_b = min(target_tl_b, max(clamped_a + 0.4, h1))
+    hook_tl_dur = max(0.4, clamped_b - clamped_a)
+
+    hook_clip = dict(target_clip)
+    hook_clip["start_sec"] = round(float(target_clip.get("start_sec", 0.0) or 0.0) + (clamped_a - target_tl_a) * speed, 3)
+    hook_clip["duration_sec"] = round(hook_tl_dur * speed, 3)
+    hook_clip["crop_scale"] = max(float(target_clip.get("crop_scale", 1.0) or 1.0), 1.18)
+    if transition and str(transition).lower() not in ("none", "cut"):
+        trans_dur = min(0.32, hook_tl_dur * 0.35)
+        hook_clip["transition_to_next"] = {"type": str(transition).lower(), "duration_sec": round(trans_dur, 2)}
+        shift_delta = max(0.2, hook_tl_dur - trans_dur)
+    else:
+        hook_clip.pop("transition_to_next", None)
+        shift_delta = hook_tl_dur
+
+    # Clone subtitles that fall inside the hook window onto [0.0 .. hook_tl_dur]
+    hook_subs = []
+    for sc in (tl.get("subtitles") or []):
+        if not isinstance(sc, dict):
+            continue
+        sa = float(sc.get("start_sec", 0.0) or 0.0)
+        sb = float(sc.get("end_sec", 0.0) or 0.0)
+        if sb > clamped_a and sa < clamped_b:
+            ns = dict(sc)
+            ns["start_sec"] = round(max(0.0, sa - clamped_a), 3)
+            ns["end_sec"] = round(min(hook_tl_dur, sb - clamped_a), 3)
+            if ns["end_sec"] > ns["start_sec"] + 0.05:
+                hook_subs.append(ns)
+
+    # Shift all existing timed tracks forward by shift_delta
+    for track_key in ("subtitles", "pictures", "image_overlays", "b_roll", "video_overlays", "color_fades", "questions", "zoom_moments", "audio_mutes", "sfx_events"):
+        if isinstance(tl.get(track_key), list):
+            tl[track_key] = _shift_timed_list_forward(tl[track_key], shift_delta)
+
+    if hook_subs:
+        tl["subtitles"] = hook_subs + list(tl.get("subtitles") or [])
+    tl["clips"] = [hook_clip] + list(clips)
+
+    return {
+        "status": "ok",
+        "action": "hook_phrase",
+        "matched_phrase": m,
+        "hook_duration_sec": round(hook_tl_dur, 3),
+        "shifted_downstream_sec": round(shift_delta, 3),
+        "clip_count": len(tl["clips"]),
+    }
+
+
+# ==============================================================================
 # ITEM 5: UNIVERSAL SELF-DESCRIBING SCHEMA (`./studio schema`)
 # ==============================================================================
 
@@ -1674,7 +1985,7 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "workflow": [
             "1. analyze --input <clip_or_folder> --visual --output projects/an.json",
             "2. draft --analysis projects/an.json --preset <preset> --output projects/tl.json",
-            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|color|audio> -t projects/tl.json ...",
+            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut-phrase|zoom-phrase|broll-phrase|hook-phrase|color|audio> -t projects/tl.json ...",
             "4. check -t projects/tl.json --strict  &&  storyboard -t projects/tl.json",
             "5. render -t projects/tl.json [--preview | --around <sec>]",
         ],
