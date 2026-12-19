@@ -14,6 +14,8 @@ Memory & Performance Design:
   Lanczos crop centered on the smoothed `[cx(t), cy(t)]`, and pipes straight to FFmpeg.
 """
 
+import hashlib
+import json
 import os
 import subprocess
 import cv2
@@ -24,10 +26,12 @@ from optical_stabilizer import solve_l1_optimal_path
 from studio_platform import WHISPER_CACHE_DIR
 
 VISION_MODELS_DIR = os.path.join(os.path.dirname(WHISPER_CACHE_DIR), "vision")
+REFRAME_CACHE_DIR = os.path.join(os.path.dirname(WHISPER_CACHE_DIR), "reframe_cache")
 YUNET_MODEL_PATH = os.path.join(VISION_MODELS_DIR, "face_detection_yunet_2023mar.onnx")
 YUNET_MODEL_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 )
+_YUNET_DETECTOR_CACHE = {}
 
 AUTO_REFRAME_MODES = {
     "gentle": {
@@ -120,14 +124,28 @@ def reframe_cache_tag(cfg):
 
 
 def _create_yunet_detector(proxy_w, proxy_h, allow_download=True):
-    """Creates an OpenCV FaceDetectorYN instance for (proxy_w, proxy_h) if available."""
+    """Returns a process-cached OpenCV FaceDetectorYN instance for (proxy_w, proxy_h),
+    suppressing noisy OpenCV dnn5 backend target warnings during creation."""
     if not hasattr(cv2, "FaceDetectorYN"):
         return None
     model_path = ensure_yunet_model(allow_download=allow_download)
     if not model_path:
         return None
+    cached = _YUNET_DETECTOR_CACHE.get(model_path)
+    if cached is not None:
+        try:
+            cached.setInputSize((int(proxy_w), int(proxy_h)))
+            return cached
+        except Exception:
+            _YUNET_DETECTOR_CACHE.pop(model_path, None)
+
+    prev_log_level = None
+    cv_log = getattr(getattr(cv2, "utils", None), "logging", None)
     try:
-        return cv2.FaceDetectorYN.create(
+        if cv_log is not None and hasattr(cv_log, "getLogLevel") and hasattr(cv_log, "setLogLevel"):
+            prev_log_level = cv_log.getLogLevel()
+            cv_log.setLogLevel(getattr(cv_log, "LOG_LEVEL_ERROR", 2))  # silence harmless dnn5 target WARN
+        det = cv2.FaceDetectorYN.create(
             model_path,
             "",
             (int(proxy_w), int(proxy_h)),
@@ -135,8 +153,16 @@ def _create_yunet_detector(proxy_w, proxy_h, allow_download=True):
             nms_threshold=0.3,
             top_k=10,
         )
+        _YUNET_DETECTOR_CACHE[model_path] = det
+        return det
     except Exception:
         return None
+    finally:
+        if prev_log_level is not None and cv_log is not None and hasattr(cv_log, "setLogLevel"):
+            try:
+                cv_log.setLogLevel(prev_log_level)
+            except Exception:
+                pass
 
 
 def detect_primary_face_norm(frame_bgr, yunet_detector=None, prev_xy=None, headroom_y_offset=0.06):
@@ -147,7 +173,7 @@ def detect_primary_face_norm(frame_bgr, yunet_detector=None, prev_xy=None, headr
     proxy_w = min(320, max(128, fw))
     scale = proxy_w / float(max(fw, 1))
     proxy_h = max(96, int(round(fh * scale)))
-    small = cv2.resize(frame_bgr, (proxy_w, proxy_h), interpolation=cv2.INTER_AREA)
+    small = frame_bgr if (fw == proxy_w and fh == proxy_h) else cv2.resize(frame_bgr, (proxy_w, proxy_h), interpolation=cv2.INTER_AREA)
 
     candidates = []
     det_name = "none"
@@ -227,6 +253,40 @@ def smooth_trajectory_1d(values, cfg):
         return np.clip(np.convolve(padded, kern, mode="valid"), 0.08, 0.92).astype(np.float32)
 
 
+def _reframe_trajectory_cache_path(
+    video_path, start_sec, duration_sec, speed_factor, target_fps, cfg, fallback_xy
+):
+    abs_p = os.path.abspath(video_path)
+    try:
+        st = os.stat(abs_p)
+        sig = f"{st.st_size}_{st.st_mtime_ns}"
+    except OSError:
+        sig = "0_0"
+    dur_key = round(float(duration_sec), 4) if (duration_sec is not None and float(duration_sec) > 0) else None
+    payload = (
+        f"{abs_p}|{sig}|{round(float(start_sec or 0.0), 4)}|{dur_key}|"
+        f"{round(float(speed_factor or 1.0), 4)}|{round(float(target_fps or 25.0), 3)}|"
+        f"{cfg.get('mode', 'track_face')}|{int(cfg.get('sample_stride', 4))}|"
+        f"{round(float(cfg.get('headroom_y_offset', 0.06)), 4)}|"
+        f"{round(float(cfg.get('w1', 0.4)), 3)}|{round(float(cfg.get('w2', 18.0)), 3)}|"
+        f"{round(float(cfg.get('w3', 180.0)), 3)}|{round(float(cfg.get('max_dev', 0.05)), 4)}|"
+        f"{round(float(fallback_xy[0]), 4)},{round(float(fallback_xy[1]), 4)}|v2"
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+    return os.path.join(REFRAME_CACHE_DIR, f"traj_{digest}.json")
+
+
+def _read_exact_bytes(stream, n_bytes):
+    """Reads exactly n_bytes from a pipe stream, returning None on EOF before n_bytes."""
+    buf = bytearray()
+    while len(buf) < n_bytes:
+        chunk = stream.read(n_bytes - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 def compute_smooth_reframe_trajectory(
     video_path,
     start_sec=0.0,
@@ -236,103 +296,190 @@ def compute_smooth_reframe_trajectory(
     cfg=None,
     fallback_xy=(0.5, 0.42),
     allow_download=True,
+    use_cache=True,
 ):
-    """Pass 1: Scans `video_path` at strided intervals using YuNet (or Haar fallback),
-    interpolates temporary occlusions, and computes a smooth L1 optimal-path `(N, 2)` float32 trajectory."""
+    """Pass 1: Scans `video_path` at strided intervals using fast FFmpeg proxy decoding
+    + YuNet (or Haar fallback), caches the L1-smoothed `(N, 2)` float32 trajectory on disk."""
     cfg = cfg or AUTO_REFRAME_MODES["track_face"]
     stride = max(1, int(cfg.get("sample_stride", 4)))
     headroom_off = float(cfg.get("headroom_y_offset", 0.06))
+    start_s = max(0.0, float(start_sec or 0.0))
+    spd = max(float(speed_factor or 1.0), 0.1)
+    tfps = max(float(target_fps or 25.0), 1.0)
 
-    cap = cv2.VideoCapture(video_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Cannot open video for auto-reframe: {video_path}")
+    cache_path = _reframe_trajectory_cache_path(
+        video_path, start_s, duration_sec, spd, tfps, cfg, fallback_xy
+    )
+    if use_cache and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            arr = np.asarray(cached.get("traj"), dtype=np.float32)
+            if arr.ndim == 2 and arr.shape[1] == 2 and arr.shape[0] >= 1:
+                stats = dict(cached.get("stats") or {})
+                stats["cache_hit"] = True
+                return arr, stats
+        except Exception:
+            pass
 
-    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
+    meta = inspect_media(video_path, detect_focus=False)
+    src_fps = float(meta.get("fps") or 25.0)
     if src_fps <= 1.0:
         src_fps = 25.0
-    src_total = max(int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1), 1)
-    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920)
-    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
+    src_w = int(meta.get("width") or 1920)
+    src_h = int(meta.get("height") or 1080)
+    src_dur = float(meta.get("duration_sec") or 0.0)
+    if src_dur <= 0.0:
+        src_dur = max(float(duration_sec or 1.0), 0.1)
 
-    start_f = max(0, min(src_total - 1, int(round(float(start_sec) * src_fps))))
+    remaining = max(src_dur - start_s, 0.04)
     if duration_sec is not None and float(duration_sec) > 0:
-        end_f = min(src_total, start_f + max(1, int(round(float(duration_sec) * src_fps))))
+        span_sec = min(remaining, float(duration_sec))
     else:
-        end_f = src_total
+        span_sec = remaining
 
-    span_src_frames = max(end_f - start_f, 1)
-    eff_dur_sec = (span_src_frames / src_fps) / max(float(speed_factor), 0.1)
-    num_out_frames = max(1, int(round(eff_dur_sec * float(target_fps))))
+    eff_dur_sec = span_sec / spd
+    num_out_frames = max(1, int(round(eff_dur_sec * tfps)))
 
-    proxy_w = min(320, max(128, src_w))
-    proxy_h = max(96, int(round(src_h * (proxy_w / float(max(src_w, 1))))))
+    proxy_w = max(128, (min(320, src_w) // 2) * 2)
+    proxy_h = max(96, (int(round(src_h * (proxy_w / float(max(src_w, 1))))) // 2) * 2)
     yunet = _create_yunet_detector(proxy_w, proxy_h, allow_download=allow_download)
 
-    sample_indices = list(range(start_f, end_f, stride))
-    if not sample_indices or sample_indices[-1] != end_f - 1:
-        sample_indices.append(end_f - 1)
-
+    sample_fps = max(1.0, src_fps / float(stride))
     det_t = []
     det_x = []
     det_y = []
     prev_xy = None
     det_used = "none"
     detected_count = 0
+    samples_checked = 0
 
+    # Fast FFmpeg input-seek + downscaled proxy pipe (avoids 4K decode in Python)
+    ffmpeg_exe = get_ffmpeg_exe()
+    cmd = [
+        ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+        "-ss", f"{start_s:.4f}",
+        "-i", video_path,
+        "-t", f"{span_sec:.4f}",
+        "-an", "-sn", "-dn",
+        "-vf", f"fps={sample_fps:.4f},scale={proxy_w}:{proxy_h}:flags=area",
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+    ]
+    frame_bytes = proxy_w * proxy_h * 3
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    sampled_frames_meta = []
     try:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
-        cur_f = start_f
-        sample_set = set(sample_indices)
-        while cur_f < end_f:
-            ok, frm = cap.read()
-            if not ok or frm is None:
+        idx = 0
+        while True:
+            raw = _read_exact_bytes(proc.stdout, frame_bytes)
+            if raw is None:
                 break
-            if cur_f in sample_set:
-                xy, score, dname = detect_primary_face_norm(
-                    frm, yunet_detector=yunet, prev_xy=prev_xy, headroom_y_offset=headroom_off
-                )
-                if xy is not None:
-                    det_t.append((cur_f - start_f) / float(max(span_src_frames - 1, 1)))
-                    det_x.append(xy[0])
-                    det_y.append(xy[1])
-                    prev_xy = xy
-                    detected_count += 1
-                    if dname != "none":
-                        det_used = dname
-            cur_f += 1
+            frm = np.frombuffer(raw, dtype=np.uint8).reshape((proxy_h, proxy_w, 3))
+            xy, score, dname = detect_primary_face_norm(
+                frm, yunet_detector=yunet, prev_xy=prev_xy, headroom_y_offset=headroom_off
+            )
+            samples_checked += 1
+            if xy is not None:
+                sampled_frames_meta.append((idx, xy[0], xy[1]))
+                prev_xy = xy
+                detected_count += 1
+                if dname != "none":
+                    det_used = dname
+            idx += 1
     finally:
-        cap.release()
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        proc.wait()
+
+    if samples_checked > 0:
+        denom = float(max(samples_checked - 1, 1))
+        for idx, x_val, y_val in sampled_frames_meta:
+            det_t.append(idx / denom)
+            det_x.append(x_val)
+            det_y.append(y_val)
+    else:
+        # Rare fallback to OpenCV VideoCapture if FFmpeg pipe returned 0 frames
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            raise RuntimeError(f"Cannot open video for auto-reframe: {video_path}")
+        src_total = max(int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1), 1)
+        start_f = max(0, min(src_total - 1, int(round(start_s * src_fps))))
+        end_f = min(src_total, start_f + max(1, int(round(span_sec * src_fps))))
+        span_src_frames = max(end_f - start_f, 1)
+        sample_indices = list(range(start_f, end_f, stride))
+        if not sample_indices or sample_indices[-1] != end_f - 1:
+            sample_indices.append(end_f - 1)
+        sample_set = set(sample_indices)
+        try:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+            cur_f = start_f
+            while cur_f < end_f:
+                ok, frm = cap.read()
+                if not ok or frm is None:
+                    break
+                if cur_f in sample_set:
+                    samples_checked += 1
+                    xy, score, dname = detect_primary_face_norm(
+                        frm, yunet_detector=yunet, prev_xy=prev_xy, headroom_y_offset=headroom_off
+                    )
+                    if xy is not None:
+                        det_t.append((cur_f - start_f) / float(max(span_src_frames - 1, 1)))
+                        det_x.append(xy[0])
+                        det_y.append(xy[1])
+                        prev_xy = xy
+                        detected_count += 1
+                        if dname != "none":
+                            det_used = dname
+                cur_f += 1
+        finally:
+            cap.release()
 
     out_grid = np.linspace(0.0, 1.0, num_out_frames, dtype=np.float64)
     if len(det_t) == 0:
         traj = np.tile(np.asarray(fallback_xy, dtype=np.float32), (num_out_frames, 1))
-        return traj, {
+        stats = {
             "mode": cfg.get("mode", "track_face"),
             "detector": "fallback_static",
-            "samples_checked": len(sample_indices),
+            "samples_checked": samples_checked,
             "faces_detected_pct": 0.0,
             "num_out_frames": num_out_frames,
             "mean_shift_norm": 0.0,
             "max_shift_norm": 0.0,
+            "cache_hit": False,
+        }
+    else:
+        raw_x = np.interp(out_grid, np.asarray(det_t, dtype=np.float64), np.asarray(det_x, dtype=np.float64))
+        raw_y = np.interp(out_grid, np.asarray(det_t, dtype=np.float64), np.asarray(det_y, dtype=np.float64))
+
+        smooth_x = smooth_trajectory_1d(raw_x, cfg)
+        smooth_y = smooth_trajectory_1d(raw_y, cfg)
+        traj = np.stack([smooth_x, smooth_y], axis=1).astype(np.float32)
+
+        shifts = np.hypot(traj[:, 0] - 0.5, traj[:, 1] - float(fallback_xy[1]))
+        stats = {
+            "mode": cfg.get("mode", "track_face"),
+            "detector": det_used,
+            "samples_checked": samples_checked,
+            "faces_detected_pct": round(100.0 * detected_count / float(max(samples_checked, 1)), 1),
+            "num_out_frames": num_out_frames,
+            "mean_shift_norm": round(float(np.mean(shifts)), 4),
+            "max_shift_norm": round(float(np.max(shifts)), 4),
+            "cache_hit": False,
         }
 
-    raw_x = np.interp(out_grid, np.asarray(det_t, dtype=np.float64), np.asarray(det_x, dtype=np.float64))
-    raw_y = np.interp(out_grid, np.asarray(det_t, dtype=np.float64), np.asarray(det_y, dtype=np.float64))
+    if use_cache:
+        try:
+            os.makedirs(REFRAME_CACHE_DIR, exist_ok=True)
+            tmp_path = cache_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump({"traj": np.round(traj, 5).tolist(), "stats": stats}, f, separators=(",", ":"))
+            os.replace(tmp_path, cache_path)
+        except Exception:
+            pass
 
-    smooth_x = smooth_trajectory_1d(raw_x, cfg)
-    smooth_y = smooth_trajectory_1d(raw_y, cfg)
-    traj = np.stack([smooth_x, smooth_y], axis=1).astype(np.float32)
-
-    shifts = np.hypot(traj[:, 0] - 0.5, traj[:, 1] - float(fallback_xy[1]))
-    stats = {
-        "mode": cfg.get("mode", "track_face"),
-        "detector": det_used,
-        "samples_checked": len(sample_indices),
-        "faces_detected_pct": round(100.0 * detected_count / float(max(len(sample_indices), 1)), 1),
-        "num_out_frames": num_out_frames,
-        "mean_shift_norm": round(float(np.mean(shifts)), 4),
-        "max_shift_norm": round(float(np.max(shifts)), 4),
-    }
     return traj, stats
 
 
@@ -394,21 +541,51 @@ def reframe_and_normalize_clip(
         cfg=cfg,
     )
 
-    cap = cv2.VideoCapture(input_path)
-    if not cap.isOpened():
-        raise RuntimeError(f"Cannot open video for reframe render: {input_path}")
+    meta = inspect_media(input_path, detect_focus=False)
+    src_w = int(meta.get("width") or 1920)
+    src_h = int(meta.get("height") or 1080)
+    src_dur = float(meta.get("duration_sec") or 0.0)
+    start_s = max(0.0, float(start_sec or 0.0))
+    spd = max(float(speed_factor or 1.0), 0.1)
+    zoom = max(1.0, float(crop_scale or 1.0))
 
-    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
-    if src_fps <= 1.0:
-        src_fps = 25.0
-    src_total = max(int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1), 1)
-    start_f = max(0, min(src_total - 1, int(round(float(start_sec) * src_fps))))
+    remaining = max(src_dur - start_s, 0.04) if src_dur > 0 else float(duration_sec or 1.0)
+    span_sec = min(remaining, float(duration_sec)) if (duration_sec is not None and float(duration_sec) > 0) else remaining
+
+    # Downscale in FFmpeg ONLY when source exceeds what lossless crop_scale needs (huge win for --preview)
+    target_ar = target_w / float(max(target_h, 1))
+    src_ar = src_w / float(max(src_h, 1))
+    if src_ar > target_ar:
+        needed_h = int(np.ceil(target_h * zoom * 1.04))
+        decode_h = min(src_h, max(target_h, (needed_h + 1) // 2 * 2))
+        decode_w = max(4, (int(round(decode_h * src_ar)) // 2) * 2)
+    else:
+        needed_w = int(np.ceil(target_w * zoom * 1.04))
+        decode_w = min(src_w, max(target_w, (needed_w + 1) // 2 * 2))
+        decode_h = max(4, (int(round(decode_w / max(src_ar, 1e-6))) // 2) * 2)
 
     out_w = target_w * 2 if compare_side_by_side else target_w
     out_h = target_h
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     ffmpeg_exe = get_ffmpeg_exe()
-    cmd = [
+
+    vf_parts = []
+    if abs(spd - 1.0) > 1e-4:
+        vf_parts.append(f"setpts=PTS/{spd:.6f}")
+    vf_parts.append(f"fps={target_fps}")
+    if decode_w != src_w or decode_h != src_h:
+        vf_parts.append(f"scale={decode_w}:{decode_h}:flags=lanczos")
+
+    dec_cmd = [
+        ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+        "-ss", f"{start_s:.4f}",
+        "-i", input_path,
+        "-t", f"{span_sec:.4f}",
+        "-an", "-sn", "-dn",
+        "-vf", ",".join(vf_parts),
+        "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+    ]
+    enc_cmd = [
         ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
         "-s", f"{out_w}x{out_h}", "-pix_fmt", "bgr24",
@@ -417,24 +594,20 @@ def reframe_and_normalize_clip(
         "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         output_path,
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
     num_out = len(traj)
+    dec_frame_bytes = decode_w * decode_h * 3
+    frames_written = 0
+    last_raw = None
 
     try:
-        last_src_idx = -1
-        last_raw = None
         for out_i in range(num_out):
-            src_offset = (out_i / float(max(target_fps, 1))) * max(float(speed_factor), 0.1) * src_fps
-            src_idx = min(src_total - 1, start_f + int(round(src_offset)))
-            if src_idx != last_src_idx or last_raw is None:
-                if src_idx != last_src_idx + 1:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, src_idx)
-                ok, raw = cap.read()
-                if ok and raw is not None:
-                    last_raw = raw
-                    last_src_idx = src_idx
+            raw_bytes = _read_exact_bytes(dec_proc.stdout, dec_frame_bytes)
+            if raw_bytes is not None:
+                last_raw = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((decode_h, decode_w, 3))
             if last_raw is None:
-                continue
+                break
 
             tracked = crop_frame_to_reframe(last_raw, target_w, target_h, traj[out_i], crop_scale=crop_scale)
             if compare_side_by_side:
@@ -444,17 +617,28 @@ def reframe_and_normalize_clip(
                 out_frm = np.hstack([static_frm, tracked])
             else:
                 out_frm = tracked
-            proc.stdin.write(out_frm.tobytes())
+            enc_proc.stdin.write(out_frm.tobytes())
+            frames_written += 1
     finally:
-        cap.release()
-        if proc.stdin:
+        if dec_proc.stdout:
             try:
-                proc.stdin.close()
+                dec_proc.stdout.close()
             except Exception:
                 pass
-        proc.wait()
+        if dec_proc.poll() is None:
+            try:
+                dec_proc.terminate()
+            except Exception:
+                pass
+        dec_proc.wait()
+        if enc_proc.stdin:
+            try:
+                enc_proc.stdin.close()
+            except Exception:
+                pass
+        enc_proc.wait()
 
-    if proc.returncode != 0:
-        raise RuntimeError(f"FFmpeg auto-reframe encode failed (rc={proc.returncode})")
+    if enc_proc.returncode != 0 or frames_written == 0:
+        raise RuntimeError(f"FFmpeg auto-reframe encode failed (rc={enc_proc.returncode}, frames={frames_written})")
 
     return {"status": "ok", "output_path": os.path.abspath(output_path), "telemetry": stats}

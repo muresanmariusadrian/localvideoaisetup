@@ -724,7 +724,7 @@ KNOWN_CLIP_KEYS = {
 }
 
 
-def check_timeline(raw_tl, resolve_fn=None):
+def check_timeline(raw_tl, resolve_fn=None, strict=False):
     """Zero-cost pre-flight timeline linter & text storyboard generator (<50ms, zero video decode).
 
     Validates schema keys (with 'did you mean?' hints), file paths, trim bounds,
@@ -949,7 +949,8 @@ def check_timeline(raw_tl, resolve_fn=None):
         storyboard_lines.append(f"#{cs['idx']} {a:.2f}-{b:.2f}s {cs['filename']}{tag_str}")
 
     return {
-        "passed": len(errors) == 0,
+        "passed": (len(errors) == 0 and len(warnings) == 0) if strict else (len(errors) == 0),
+        "strict": bool(strict),
         "preset": tl.get("_resolved_preset") or tl.get("preset"),
         "resolution": str(tl.get("resolution", "source")),
         "fps": tl.get("fps", "source"),
@@ -1004,6 +1005,40 @@ def _fit_preview_frame(frame_bgr, target_w, target_h, fit_mode="smart_crop", foc
     return canvas
 
 
+def _select_storyboard_times(total_dur, n_req, priority_windows=None):
+    """Selects `n_req` sorted sample timestamps across [3%..97%] of `total_dur`,
+    guaranteeing at least one frame inside each active B-roll/picture/zoom window."""
+    import numpy as np
+
+    times = np.linspace(total_dur * 0.03, total_dur * 0.97, n_req).tolist()
+    if not priority_windows:
+        return times
+
+    pinned = [False] * len(times)
+    t_min = total_dur * 0.02
+    t_max = total_dur * 0.98
+    for w0, w1 in priority_windows:
+        lo = max(t_min, min(t_max, float(w0)))
+        hi = max(lo, min(t_max, float(w1)))
+        if hi <= lo + 0.02:
+            continue
+        # Already covered by an existing sample? Pin that slot and move on.
+        covered_idx = next((idx for idx, tv in enumerate(times) if lo <= tv <= hi), None)
+        if covered_idx is not None:
+            pinned[covered_idx] = True
+            continue
+        mid = 0.5 * (lo + hi)
+        unpinned = [idx for idx, is_p in enumerate(pinned) if not is_p]
+        if not unpinned:
+            break
+        nearest = min(unpinned, key=lambda idx: abs(times[idx] - mid))
+        times[nearest] = mid
+        pinned[nearest] = True
+
+    times.sort()
+    return times
+
+
 def render_timeline_storyboard(
     raw_tl,
     output_jpg_path,
@@ -1012,10 +1047,11 @@ def render_timeline_storyboard(
     resolve_res_fn=None,
 ):
     """Renders `num_frames` WYSIWYG proxy keyframes directly from a Timeline JSON in ~1-2s
-    (zero MP4 encode, zero full-video decode) with full color grading, B&W fades, pictures[],
-    and Romanian subtitles composited so LLMs and humans can visually QC before full render."""
+    (zero MP4 encode, zero full-video decode) with full color grading, B&W fades, auto_reframe,
+    zoom_moments, b_roll[], pictures[], and Romanian subtitles composited for pre-render QC."""
     import cv2
     import numpy as np
+    from auto_reframe import compute_smooth_reframe_trajectory, parse_auto_reframe_config
     from media_ingest import inspect_media
     from transitions_and_fx import (
         apply_bw_blend,
@@ -1023,6 +1059,7 @@ def render_timeline_storyboard(
         apply_color_adjust,
         apply_color_grade,
         apply_color_fades,
+        apply_zoom_moments,
         composite_pictures_on_frame,
         composite_subtitle_on_frame,
         has_active_color_adjust,
@@ -1079,6 +1116,7 @@ def render_timeline_storyboard(
             "tl_end": tl_end,
             "eff_dur": eff_dur,
             "start_s": start_s,
+            "raw_dur": float(raw_d) if (meta.get("media_type") != "photo" and raw_d is not None) else None,
             "speed": speed,
         })
         cursor = tl_end
@@ -1086,20 +1124,33 @@ def render_timeline_storyboard(
 
     total_dur = max(cursor, 0.1)
     n_req = max(2, min(int(num_frames or 8), 16))
-    sample_times = np.linspace(total_dur * 0.03, total_dur * 0.97, n_req).tolist()
 
     global_cg = tl.get("color_grade")
     global_ca = tl.get("color_adjust")
+    global_auto_reframe = tl.get("auto_reframe", None)
     bw_in_sec = max(0.0, float(tl.get("bw_fade_in_sec", 0.0) or 0.0))
     bw_out_sec = max(0.0, float(tl.get("bw_fade_out_sec", 0.0) or 0.0))
     global_bw_style = str(tl.get("bw_style", "cinema") or "cinema").strip().lower()
     color_fades = tl.get("color_fades") or []
     pre_cf = [cf for cf in color_fades if isinstance(cf, dict) and not cf.get("after_subtitles")]
     post_cf = [cf for cf in color_fades if isinstance(cf, dict) and cf.get("after_subtitles")]
+    zoom_moments = [z for z in (tl.get("zoom_moments") or []) if isinstance(z, dict)]
+    pre_zooms = [z for z in zoom_moments if not z.get("after_subtitles")]
+    post_zooms = [z for z in zoom_moments if z.get("after_subtitles")]
     pictures = list(tl.get("pictures") or []) + list(tl.get("image_overlays") or [])
     below_pics = [p for p in pictures if isinstance(p, dict) and str(p.get("z_order", "below_subtitles")).lower() != "above_subtitles"]
     above_pics = [p for p in pictures if isinstance(p, dict) and str(p.get("z_order", "")).lower() == "above_subtitles"]
     broll_items = list(tl.get("b_roll") or []) + list(tl.get("video_overlays") or [])
+
+    # Guarantee at least one storyboard frame lands inside each B-roll, picture, and zoom window
+    priority_windows = []
+    for item in broll_items + pictures + zoom_moments:
+        if isinstance(item, dict) and "start_sec" in item and "end_sec" in item:
+            ws, we = float(item.get("start_sec", 0.0) or 0.0), float(item.get("end_sec", 0.0) or 0.0)
+            if we > ws and ws < total_dur:
+                priority_windows.append((ws, we))
+    sample_times = _select_storyboard_times(total_dur, n_req, priority_windows=priority_windows)
+
     from broll_engine import BRollOverlayManager
     below_broll_mgr = BRollOverlayManager(broll_items, pw, ph, global_color_adjust=global_ca, z_filter="below_subtitles")
     above_broll_mgr = BRollOverlayManager(broll_items, pw, ph, global_color_adjust=global_ca, z_filter="above_subtitles")
@@ -1108,6 +1159,7 @@ def render_timeline_storyboard(
     # Open VideoCapture handles lazily per unique source video and release all in finally
     caps = {}
     photo_cache = {}
+    reframe_traj_cache = {}
     tile_w = 270 if ph >= pw else 360
     tile_h = max(64, int(round(tile_w * (ph / float(max(pw, 1))))))
     cols = min(4, n_req)
@@ -1150,12 +1202,33 @@ def render_timeline_storyboard(
                 if not ok or raw_frm is None:
                     frm = np.zeros((ph, pw, 3), dtype=np.uint8)
                 else:
+                    eff_focus_xy = c.get("focus_xy")
+                    rf_cfg = parse_auto_reframe_config(c.get("auto_reframe", global_auto_reframe))
+                    if rf_cfg is not None:
+                        if sp_idx not in reframe_traj_cache:
+                            try:
+                                traj, _ = compute_smooth_reframe_trajectory(
+                                    sp["abs_p"],
+                                    start_sec=sp["start_s"],
+                                    duration_sec=sp["raw_dur"],
+                                    speed_factor=sp["speed"],
+                                    target_fps=target_fps,
+                                    cfg=rf_cfg,
+                                    use_cache=True,
+                                )
+                                reframe_traj_cache[sp_idx] = traj
+                            except Exception:
+                                reframe_traj_cache[sp_idx] = None
+                        traj = reframe_traj_cache.get(sp_idx)
+                        if traj is not None and len(traj) > 0:
+                            t_idx = max(0, min(len(traj) - 1, int(round(local_t * target_fps))))
+                            eff_focus_xy = [float(traj[t_idx][0]), float(traj[t_idx][1])]
                     frm = _fit_preview_frame(
                         raw_frm,
                         pw,
                         ph,
                         fit_mode=c.get("fit_mode", "smart_crop"),
-                        focus_xy=c.get("focus_xy"),
+                        focus_xy=eff_focus_xy,
                         crop_scale=float(c.get("crop_scale", 1.0) or 1.0),
                     )
                     del raw_frm
@@ -1172,7 +1245,9 @@ def render_timeline_storyboard(
                 cur_c = min(tot_c - 1, int(round(local_t * target_fps)))
                 frm = apply_clip_bw_fade(frm, cur_c, tot_c, target_fps, c.get("bw_fade"))
 
-            # Timeline-level B&W fades, b_roll[], pictures[], and subtitles[]
+            # Timeline-level zoom_moments, B&W fades, b_roll[], pictures[], and subtitles[]
+            if pre_zooms:
+                frm = apply_zoom_moments(frm, t_now, pre_zooms, default_focus_xy=(0.5, 0.42))
             if below_broll_mgr:
                 frm = below_broll_mgr.composite(frm, t_now, frame_idx=i)
             if pre_cf:
@@ -1208,6 +1283,8 @@ def render_timeline_storyboard(
                 frm = above_broll_mgr.composite(frm, t_now, frame_idx=i)
             if post_cf:
                 frm = apply_color_fades(frm, t_now, post_cf)
+            if post_zooms:
+                frm = apply_zoom_moments(frm, t_now, post_zooms, default_focus_xy=(0.5, 0.48))
 
             th = cv2.resize(frm, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
             del frm
@@ -1652,6 +1729,96 @@ def edit_audio_settings(tl, voice_enhance=None, loudnorm=None, music_path=None, 
     return {"status": "ok", "action": "audio", "changes": changes}
 
 
+def edit_reframe_settings(tl, mode="track_face", clip_index=None, sample_stride=None):
+    """Updates global or per-clip `auto_reframe` setting cleanly via CLI."""
+    m = str(mode or "track_face").strip().lower()
+    valid = ("track_face", "gentle", "dynamic", "off", "false", "none")
+    if m not in valid:
+        raise ValueError(f"Unknown reframe mode '{m}'. Allowed: {', '.join(valid)}")
+
+    disable = m in ("off", "false", "none")
+    if disable:
+        val = False
+    elif sample_stride is not None:
+        val = {"mode": m, "sample_stride": max(1, min(15, int(sample_stride)))}
+    else:
+        val = m
+
+    if clip_index is not None:
+        clips = tl.get("clips") or []
+        idx = int(clip_index)
+        if idx < 0 or idx >= len(clips):
+            raise IndexError(f"Clip index {idx} out of range (0..{max(len(clips) - 1, 0)})")
+        if disable:
+            clips[idx].pop("auto_reframe", None)
+        else:
+            clips[idx]["auto_reframe"] = val
+        target = f"clips[{idx}].auto_reframe"
+    else:
+        if disable:
+            tl.pop("auto_reframe", None)
+        else:
+            tl["auto_reframe"] = val
+        target = "auto_reframe"
+
+    return {"status": "ok", "action": "reframe", "target": target, "value": val}
+
+
+def edit_clip_settings(
+    tl,
+    clip_index,
+    j_cut_sec=None,
+    l_cut_sec=None,
+    crop_scale=None,
+    transition=None,
+    transition_dur=None,
+    speed=None,
+):
+    """Atomically updates per-clip timing/framing/transition fields (e.g. j_cut_sec, l_cut_sec, crop_scale)."""
+    clips = tl.get("clips") or []
+    idx = int(clip_index)
+    if idx < 0 or idx >= len(clips):
+        raise IndexError(f"Clip index {idx} out of range (0..{max(len(clips) - 1, 0)})")
+    clip = clips[idx]
+    changes = []
+
+    if j_cut_sec is not None:
+        v = max(0.0, float(j_cut_sec))
+        if v == 0.0:
+            clip.pop("j_cut_sec", None)
+        else:
+            clip["j_cut_sec"] = round(v, 3)
+        changes.append(f"j_cut_sec={round(v, 3)}")
+    if l_cut_sec is not None:
+        v = max(0.0, float(l_cut_sec))
+        if v == 0.0:
+            clip.pop("l_cut_sec", None)
+        else:
+            clip["l_cut_sec"] = round(v, 3)
+        changes.append(f"l_cut_sec={round(v, 3)}")
+    if crop_scale is not None:
+        v = max(1.0, float(crop_scale))
+        clip["crop_scale"] = round(v, 3)
+        changes.append(f"crop_scale={round(v, 3)}")
+    if speed is not None:
+        v = max(0.1, float(speed))
+        clip["speed"] = round(v, 3)
+        changes.append(f"speed={round(v, 3)}")
+    if transition is not None:
+        t_low = str(transition).strip().lower()
+        if t_low in ("none", "cut", "hard_cut", "off"):
+            clip.pop("transition_to_next", None)
+            changes.append("transition_to_next=none")
+        else:
+            t_obj = {"type": t_low}
+            if transition_dur is not None:
+                t_obj["duration_sec"] = round(max(0.1, float(transition_dur)), 2)
+            clip["transition_to_next"] = t_obj
+            changes.append(f"transition_to_next={t_low}")
+
+    return {"status": "ok", "action": "clip", "clip_index": idx, "changes": changes}
+
+
 # ==============================================================================
 # PHASE 4: TRANSCRIPT-NATIVE EDITING (`cut-phrase`, `zoom-phrase`, `broll-phrase`, `hook-phrase`)
 # ==============================================================================
@@ -1689,23 +1856,26 @@ def _flatten_timeline_words(tl):
                 for ti, tok in enumerate(toks):
                     words.append({
                         "tok": tok,
-                        "raw": raw if ti == 0 else tok,
+                        "raw": raw if ti == 0 else "",
                         "start_sec": ws + ti * step,
                         "end_sec": ws + (ti + 1) * step,
                     })
         else:
             raw_txt = str(c.get("text", "") or "").strip()
-            toks = _norm_ascii_tokens(raw_txt)
-            if not toks:
+            flat_pairs = []
+            for part in raw_txt.split():
+                sub_toks = _norm_ascii_tokens(part)
+                for si, tok in enumerate(sub_toks):
+                    flat_pairs.append((tok, part if si == 0 else ""))
+            if not flat_pairs:
                 continue
             cs = float(c.get("start_sec", 0.0) or 0.0)
             ce = float(c.get("end_sec", cs + 0.5) or (cs + 0.5))
-            step = max(ce - cs, 0.1) / float(len(toks))
-            raw_parts = raw_txt.split()
-            for ti, tok in enumerate(toks):
+            step = max(ce - cs, 0.1) / float(len(flat_pairs))
+            for ti, (tok, raw_val) in enumerate(flat_pairs):
                 words.append({
                     "tok": tok,
-                    "raw": raw_parts[ti] if ti < len(raw_parts) else tok,
+                    "raw": raw_val,
                     "start_sec": cs + ti * step,
                     "end_sec": cs + (ti + 1) * step,
                 })
@@ -1782,12 +1952,45 @@ def find_phrase_in_timeline(tl, phrase, min_score=0.55):
 
     i0, i1 = best
     span = words[i0:i1]
+    matched_parts = []
+    for idx_w, w in enumerate(span):
+        if w["raw"]:
+            matched_parts.append(w["raw"])
+        elif idx_w == 0:
+            matched_parts.append(w["tok"])
     return {
         "start_sec": round(float(span[0]["start_sec"]), 3),
         "end_sec": round(float(span[-1]["end_sec"]), 3),
-        "matched_text": " ".join(w["raw"] for w in span),
+        "matched_text": " ".join(matched_parts),
         "score": round(min(1.0, float(best_score)), 3),
     }
+
+
+def _clamp_overlapping_subtitles(cues, min_gap=0.01):
+    """Prevents consecutive subtitle cues on the same vertical track from overlapping in time."""
+    if not cues or len(cues) < 2:
+        return cues
+    ordered = [dict(c) if isinstance(c, dict) else c for c in cues]
+    ordered.sort(key=lambda c: float(c.get("start_sec", 0.0)) if isinstance(c, dict) else 0.0)
+    last_by_track = {}
+    for c in ordered:
+        if not isinstance(c, dict) or "start_sec" not in c or "end_sec" not in c:
+            continue
+        track_key = c.get("y_pct")
+        prev = last_by_track.get(track_key)
+        cur_s = float(c["start_sec"])
+        if prev is not None:
+            prev_s = float(prev["start_sec"])
+            prev_e = float(prev["end_sec"])
+            limit = cur_s - float(min_gap)
+            if prev_e > limit:
+                prev["end_sec"] = round(max(prev_s + 0.05, limit), 3)
+                if prev["end_sec"] > cur_s:
+                    c["start_sec"] = round(prev["end_sec"] + float(min_gap), 3)
+                    if float(c["end_sec"]) <= float(c["start_sec"]):
+                        c["end_sec"] = round(float(c["start_sec"]) + 0.05, 3)
+        last_by_track[track_key] = c
+    return ordered
 
 
 def _shift_timed_list_forward(items, delta_sec):
@@ -1950,7 +2153,9 @@ def edit_hook_phrase(tl, phrase, pad_sec=0.12, transition="dip_to_black", inspec
             tl[track_key] = _shift_timed_list_forward(tl[track_key], shift_delta)
 
     if hook_subs:
-        tl["subtitles"] = hook_subs + list(tl.get("subtitles") or [])
+        tl["subtitles"] = _clamp_overlapping_subtitles(hook_subs + list(tl.get("subtitles") or []))
+    elif isinstance(tl.get("subtitles"), list):
+        tl["subtitles"] = _clamp_overlapping_subtitles(tl["subtitles"])
     tl["clips"] = [hook_clip] + list(clips)
 
     return {
@@ -1983,9 +2188,9 @@ def build_studio_schema(presets_dict=None, as_text=False):
     schema = {
         "studio": "local-ai-video-studio",
         "workflow": [
-            "1. analyze -i <clip|dir> --visual -o an.json",
-            "2. draft --analysis an.json --preset <p> -o tl.json",
-            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut-phrase|zoom-phrase|broll-phrase|hook-phrase|color|audio> -t tl.json",
+            "1. analyze -i <path> --visual -o an.json",
+            "2. draft -a an.json -p <preset> -o tl.json",
+            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut/zoom/broll/hook-phrase|reframe|clip|color|audio> -t tl.json",
             "4. check -t tl.json --strict && storyboard -t tl.json",
             "5. render -t tl.json [--preview|--around <s>]",
         ],
@@ -1999,20 +2204,21 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "color_quick_presets": sorted(COLOR_QUICK_PRESETS.keys()),
         "subtitle_styles": list(SUBTITLE_STYLES),
         "voice_enhance": ["ai_studio", "voice_isolation", "dji_studio", "subtle"],
-        "extras": "b_roll[], j_cut_sec, l_cut_sec, auto_reframe",
+        "extras": "b_roll, j_cut, l_cut, auto_reframe",
     }
     if not as_text:
         return schema
 
     lines = [
-        "LOCAL AI VIDEO STUDIO — COMPACT CHEAT SHEET",
+        "LOCAL AI VIDEO STUDIO — CHEAT SHEET",
         "Workflow:",
         *[f"  {w}" for w in schema["workflow"]],
         f"Presets: {', '.join(schema['presets'])}",
         f"Transitions: {', '.join(schema['transitions'])}",
-        f"B&W Styles: {', '.join(schema['bw_styles'])} | Modes: {', '.join(schema['bw_modes'])}",
-        f"Picture Layouts: {', '.join(schema['picture_layouts'])}",
-        f"Picture Anims: {', '.join(schema['picture_animations'])}",
-        f"Color Presets: {', '.join(schema['color_quick_presets'])} | Voice: {', '.join(schema['voice_enhance'])}",
+        f"B&W: {', '.join(schema['bw_styles'])} | Modes: {', '.join(schema['bw_modes'])}",
+        f"Layouts: {', '.join(schema['picture_layouts'])}",
+        f"Anims: {', '.join(schema['picture_animations'])}",
+        f"Color: {', '.join(schema['color_quick_presets'])} | Voice: {', '.join(schema['voice_enhance'])}",
+        "Flags: *-phrase --phrase | broll-phrase -p <mp4> | reframe -m <track_face|off> | clip -i <n> [--j-cut] | audio --voice <v>",
     ]
     return "\n".join(lines)

@@ -1,6 +1,6 @@
 # Timeline JSON Schema — Compact Reference
 
-Consumed by `video_studio_cli.py render --timeline <file.json>` (defaults output to `D:\SonyCamera\EditateVideo\<name>.mp4`).
+Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp4>]` (output path is CLI-only — do not put `"output"` in JSON; defaults to `D:\SonyCamera\EditateVideo\<name>.mp4`).
 
 ## Top-Level Fields
 | Field | Type | Default | Notes |

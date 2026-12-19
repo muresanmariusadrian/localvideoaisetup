@@ -14,6 +14,8 @@ if SCRIPTS_DIR not in sys.path:
 
 from auto_reframe import (
     AUTO_REFRAME_MODES,
+    _create_yunet_detector,
+    compute_smooth_reframe_trajectory,
     crop_frame_to_reframe,
     ensure_yunet_model,
     parse_auto_reframe_config,
@@ -95,6 +97,32 @@ class TestDynamicAutoReframe(unittest.TestCase):
             h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             cap.release()
             self.assertEqual((w, h), (360, 320))
+
+    def test_trajectory_disk_cache_hit_and_singleton_yunet(self):
+        d1 = _create_yunet_detector(320, 180, allow_download=False)
+        d2 = _create_yunet_detector(320, 180, allow_download=False)
+        if d1 is not None:
+            self.assertIs(d1, d2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            in_mp4 = os.path.join(tmp, "cache_test.mp4")
+            ffmpeg = get_ffmpeg_exe()
+            subprocess.run([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=1.0:size=640x360:rate=50",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", in_mp4,
+            ], check=True, capture_output=True)
+
+            traj1, stats1 = compute_smooth_reframe_trajectory(
+                in_mp4, start_sec=0.0, duration_sec=0.8, target_fps=25, cfg=AUTO_REFRAME_MODES["track_face"], use_cache=True
+            )
+            self.assertFalse(stats1.get("cache_hit", False))
+            traj2, stats2 = compute_smooth_reframe_trajectory(
+                in_mp4, start_sec=0.0, duration_sec=0.8, target_fps=25, cfg=AUTO_REFRAME_MODES["track_face"], use_cache=True
+            )
+            self.assertTrue(stats2.get("cache_hit", False))
+            self.assertEqual(traj1.shape, traj2.shape)
+            np.testing.assert_allclose(traj1, traj2, atol=1e-4)
 
 
 if __name__ == "__main__":

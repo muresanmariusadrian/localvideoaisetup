@@ -157,6 +157,51 @@ class TestAtomicEditCommands(unittest.TestCase):
         self.assertLess(ms, 20.0, f"Ripple cut took {ms:.2f}ms")
         self.assertLess(peak_b / 1024.0, 1024.0, f"Peak RAM {peak_b/1024:.1f}KB")
 
+    def test_edit_reframe_and_clip_cli_and_bright_bg_subtitle_contrast(self):
+        import numpy as np
+        from transitions_and_fx import composite_subtitle_on_frame
+
+        cli_script = os.path.join(SCRIPTS_DIR, "video_studio_cli.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tl_path = os.path.join(tmpdir, "tl.json")
+            tl = {
+                "preset": "alexandra_reel",
+                "clips": [
+                    {"path": "a.mp4", "start_sec": 0.0, "duration_sec": 4.0},
+                    {"path": "a.mp4", "start_sec": 5.0, "duration_sec": 4.0},
+                ],
+            }
+            with open(tl_path, "w", encoding="utf-8") as f:
+                json.dump(tl, f)
+
+            r1 = subprocess.run(
+                [sys.executable, cli_script, "edit", "reframe", "-t", tl_path, "--mode", "track_face"],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = subprocess.run(
+                [sys.executable, cli_script, "edit", "clip", "-t", tl_path, "-i", "1", "--j-cut", "0.30", "--crop-scale", "1.22"],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+
+            with open(tl_path, "r", encoding="utf-8") as f:
+                updated = json.load(f)
+            self.assertEqual(updated["auto_reframe"], "track_face")
+            self.assertAlmostEqual(updated["clips"][1]["j_cut_sec"], 0.30, places=2)
+            self.assertAlmostEqual(updated["clips"][1]["crop_scale"], 1.22, places=2)
+
+            # Verify bright-background auto-contrast halo boosts contrast on snow while leaving dark frames untouched
+            cues = [{"start_sec": 0.0, "end_sec": 2.0, "text": "Contrast clar pe zăpadă"}]
+            snow_frm = np.full((640, 360, 3), 238, dtype=np.uint8)
+            snow_out = composite_subtitle_on_frame(snow_frm, 1.0, cues, default_style="clean_minimal", default_y_pct=50)
+            self.assertLess(int(snow_out[280:360, 20:340].min()), 145, "Expected dark contrast halo behind white text on snow")
+            self.assertGreater(int(snow_out[280:360, 20:340].max()), 240, "Expected crisp white subtitle glyphs")
+
+            dark_frm = np.full((640, 360, 3), 38, dtype=np.uint8)
+            dark_out = composite_subtitle_on_frame(dark_frm, 1.0, cues, default_style="clean_minimal", default_y_pct=50)
+            self.assertEqual(int(dark_out[10, 10, 0]), 38)
+
 
 if __name__ == "__main__":
     unittest.main()

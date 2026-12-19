@@ -2540,6 +2540,49 @@ def composite_pictures_on_frame(frame_bgr, t_sec, picture_items):
     return out_frame
 
 
+def _apply_bright_bg_subtitle_contrast(frame_bgr, s_alpha, vis, luma_threshold=150.0):
+    """For box-less light subtitle styles (e.g. clean_minimal), detects bright local backgrounds
+    (snow, sky, white walls) under the text ROI and adds a subtle feathered dark halo behind the
+    glyphs so white text stays crisp without altering dark/normal scenes."""
+    rows = np.any(s_alpha > 0.15, axis=1)
+    if not np.any(rows):
+        return frame_bgr
+    cols = np.any(s_alpha > 0.15, axis=0)
+    y_idx = np.flatnonzero(rows)
+    x_idx = np.flatnonzero(cols)
+    y0, y1 = int(y_idx[0]), int(y_idx[-1]) + 1
+    x0, x1 = int(x_idx[0]), int(x_idx[-1]) + 1
+
+    roi = frame_bgr[y0:y1, x0:x1]
+    bg_luma = float(
+        0.114 * np.mean(roi[:, :, 0]) + 0.587 * np.mean(roi[:, :, 1]) + 0.299 * np.mean(roi[:, :, 2])
+    )
+    if bg_luma <= float(luma_threshold):
+        return frame_bgr
+
+    boost = min(1.0, (bg_luma - float(luma_threshold)) / 55.0)
+    h, w = frame_bgr.shape[:2]
+    pad = max(8, int(round(min(h, w) * 0.016)))
+    ry0, ry1 = max(0, y0 - pad), min(h, y1 + pad)
+    rx0, rx1 = max(0, x0 - pad), min(w, x1 + pad)
+
+    a_roi = np.clip(s_alpha[ry0:ry1, rx0:rx1], 0.0, 1.0).astype(np.float32)
+    k = max(3, (pad // 2) | 1)
+    kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    dilated = cv2.dilate(a_roi, kern, iterations=1)
+    bk = max(5, (pad | 1))
+    halo = cv2.GaussianBlur(dilated, (bk, bk), sigmaX=max(2.5, pad * 0.42))
+    h_max = float(halo.max())
+    if h_max > 1e-4:
+        halo = halo / h_max
+
+    out = frame_bgr.copy()
+    sub = out[ry0:ry1, rx0:rx1].astype(np.float32)
+    atten = 1.0 - halo[:, :, None] * np.float32(0.62 * boost * float(vis))
+    out[ry0:ry1, rx0:rx1] = np.clip(sub * atten, 0.0, 255.0).astype(np.uint8)
+    return out
+
+
 def composite_subtitle_on_frame(
     frame_bgr,
     t_sec,
@@ -2666,6 +2709,8 @@ def composite_subtitle_on_frame(
         if vis <= 0.01:
             continue
 
+        if not img_path and style in ("clean_minimal", "editorial_warm", "minimal_outline"):
+            out_frame = _apply_bright_bg_subtitle_contrast(out_frame, s_alpha, vis)
         out_frame = fast_blend_bgr(s_bgr, out_frame, s_alpha * np.float32(vis))
 
     return out_frame

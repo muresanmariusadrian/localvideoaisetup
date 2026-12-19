@@ -143,6 +143,65 @@ class TestCheckAndStoryboard(unittest.TestCase):
             self.assertEqual(r_sb.returncode, 0, f"storyboard CLI failed:\n{r_sb.stderr}")
             self.assertTrue(os.path.exists(sb_cli_jpg))
 
+    def test_check_strict_fails_on_warnings(self):
+        cli_script = os.path.join(SCRIPTS_DIR, "video_studio_cli.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid = os.path.join(tmpdir, "clip.mp4")
+            _write_clip(vid, w=540, h=960, fps=25, duration_sec=2.0)
+            tl_warn = {
+                "preset": "alexandra_reel",
+                "output": "should_be_cli_flag.mp4",
+                "clips": [{"path": vid, "start_sec": 0.0, "duration_sec": 2.0}],
+            }
+            rep_relaxed = check_timeline(tl_warn, resolve_fn=resolve_timeline_presets_and_questions, strict=False)
+            self.assertTrue(rep_relaxed["passed"])
+            self.assertEqual(len(rep_relaxed["warnings"]), 1)
+
+            rep_strict = check_timeline(tl_warn, resolve_fn=resolve_timeline_presets_and_questions, strict=True)
+            self.assertFalse(rep_strict["passed"])
+            self.assertTrue(rep_strict["strict"])
+
+            tl_path = os.path.join(tmpdir, "warn_tl.json")
+            with open(tl_path, "w", encoding="utf-8") as f:
+                json.dump(tl_warn, f)
+            r = subprocess.run(
+                [sys.executable, cli_script, "check", "--timeline", tl_path, "--strict"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r.returncode, 2, f"Expected exit 2 under --strict on warnings, got {r.returncode}")
+            self.assertFalse(json.loads(r.stdout)["passed"])
+
+    def test_storyboard_samples_short_broll_and_zoom_windows(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid = os.path.join(tmpdir, "main.mp4")
+            broll = os.path.join(tmpdir, "broll.mp4")
+            _write_clip(vid, w=640, h=360, fps=25, duration_sec=10.0)
+            _write_clip(broll, w=640, h=360, fps=25, duration_sec=2.0)
+
+            sb_jpg = os.path.join(tmpdir, "sb_overlay.jpg")
+            tl = {
+                "resolution": "9:16",
+                "fps": 25,
+                "auto_reframe": "track_face",
+                "b_roll": [{"path": broll, "start_sec": 3.1, "end_sec": 3.9, "layout": "fullscreen"}],
+                "zoom_moments": [{"start_sec": 6.2, "end_sec": 6.9, "scale": 1.4, "mode": "smooth"}],
+                "clips": [{"path": vid, "start_sec": 0.0, "duration_sec": 10.0}],
+            }
+            sb_res = render_timeline_storyboard(
+                tl,
+                sb_jpg,
+                num_frames=8,
+                resolve_fn=resolve_timeline_presets_and_questions,
+                resolve_res_fn=resolve_resolution,
+            )
+            self.assertTrue(os.path.exists(sb_jpg))
+            self.assertEqual(sb_res["frames_rendered"], 8)
+            ts = sb_res["sampled_times_sec"]
+            self.assertTrue(any(3.1 <= t <= 3.9 for t in ts), f"B-roll window missed: {ts}")
+            self.assertTrue(any(6.2 <= t <= 6.9 for t in ts), f"Zoom window missed: {ts}")
+
 
 if __name__ == "__main__":
     unittest.main()

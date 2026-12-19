@@ -43,12 +43,12 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    ./studio render --timeline "projects/<name>.json"
    ```
    - `check` lints the JSON in <50ms (catches typos, missing files, trim bounds, and prints a 1-line-per-clip text storyboard).
-   - `storyboard` renders 8 WYSIWYG proxy keyframes (with color grade, B&W fades, `pictures[]`, and subtitles) into `exports/<name>_storyboard.jpg` in ~1–2s without encoding an MP4.
-   - Fast iteration & transcript-native editing: use `./studio edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut-phrase|zoom-phrase|broll-phrase|hook-phrase|color|audio>` for atomic timeline updates by timestamp **or by quoting spoken Romanian/English phrases directly** (no manual timestamp math or full-JSON rewrites), `--preview` (50% res, OS hardware encoder), `--around <sec> --window 2.5`, or `patch-at --at <sec>`.
+   - `storyboard` renders 8 WYSIWYG proxy keyframes (with color grade, `auto_reframe`, `zoom_moments`, B&W fades, `b_roll[]`, `pictures[]`, and subtitles, guaranteeing coverage of overlay windows) into `exports/<name>_storyboard.jpg` in ~1–2s without encoding an MP4.
+   - Fast iteration & transcript-native editing: use `./studio edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut-phrase|zoom-phrase|broll-phrase|hook-phrase|reframe|clip|color|audio>` for atomic timeline updates by timestamp **or by quoting spoken Romanian/English phrases directly** (no manual timestamp math or full-JSON rewrites), `--preview` (50% res, OS hardware encoder), `--around <sec> --window 2.5`, or `patch-at --at <sec>`.
    - One-shot optical stabilization (Cinema L1 Optimal-Path, zero black borders — best on **50fps/60fps** handheld clips; keep 25fps for tripod/static shots): `./studio stabilize --input "<clip.mp4>" --mode cinema --crop-scale 1.10` (or add `"stabilize": "cinema"` in timeline JSON).
    - One-shot optical-flow cinema motion blur (restores 180° natural motion on high-shutter daylight footage like 50fps @ 1/500s): `./studio motion-blur --input "<clip.mp4>" --mode cinema --compare` (or add `"motion_blur": "cinema"` in timeline JSON).
    - Multi-clone / tripod video masking (`clips[].layers[]`): stack 2–3 tripod takes with feathered masks (`"center_third"`, `"right_third"`, `vertical_strip`, `polygon`, `auto_align: true`, `match_exposure: true`) and inspect seams in 1 second via `./studio mask-preview --timeline "projects/<name>.json"`.
-   - Confirm `validation.passed == true` and `black_frames_count == 0`, then inspect `exports/<name>_validation_contact_sheet.jpg` with `read_file` before replying.
+   - Confirm `validation.passed == true` and no unexpected `black_frames_count` (`0` on hard cuts; a few frames are expected during `dip_to_black` or fade-in/out), then inspect `exports/<name>_validation_contact_sheet.jpg` with `read_file` before replying.
 
 ## Studio Style Rules
 - **Concise LLM Output**: Keep progress updates and final replies very short (2–4 brief bullets: action taken, export path, QC result). Never dump raw JSON or verbose logs.

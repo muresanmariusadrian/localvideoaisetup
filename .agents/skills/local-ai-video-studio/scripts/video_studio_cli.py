@@ -101,6 +101,8 @@ from ai_workflow import (
     edit_zoom_phrase,
     edit_broll_phrase,
     edit_hook_phrase,
+    edit_reframe_settings,
+    edit_clip_settings,
     edit_color_adjust,
     edit_audio_settings,
     build_studio_schema,
@@ -650,10 +652,11 @@ def cmd_check(args):
     tl_path = os.path.abspath(args.timeline)
     with open(tl_path, "r", encoding="utf-8-sig") as f:
         raw_tl = json.load(f)
-    report = check_timeline(raw_tl, resolve_fn=resolve_timeline_presets_and_questions)
+    strict = bool(getattr(args, "strict", False))
+    report = check_timeline(raw_tl, resolve_fn=resolve_timeline_presets_and_questions, strict=strict)
     report["timeline_path"] = tl_path.replace("\\", "/")
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    if getattr(args, "strict", False) and not report.get("passed"):
+    if strict and not report.get("passed"):
         sys.exit(2)
 
 
@@ -781,6 +784,24 @@ def cmd_edit(args):
             quick_preset=args.quick_preset,
             clip_index=args.clip,
             reset=bool(args.reset),
+        )
+    elif action == "reframe":
+        res = edit_reframe_settings(
+            tl,
+            mode=args.mode,
+            clip_index=args.clip,
+            sample_stride=args.stride,
+        )
+    elif action == "clip":
+        res = edit_clip_settings(
+            tl,
+            clip_index=args.index,
+            j_cut_sec=args.j_cut,
+            l_cut_sec=args.l_cut,
+            crop_scale=args.crop_scale,
+            transition=args.transition,
+            transition_dur=args.transition_dur,
+            speed=args.speed,
         )
     elif action == "audio":
         res = edit_audio_settings(
@@ -3182,7 +3203,7 @@ def build_parser():
     # check (zero-cost pre-flight linter & text storyboard)
     p_ck = sub.add_parser("check", help="Validate a timeline JSON in <50ms (typos, missing files, bounds, storyboard) without rendering")
     p_ck.add_argument("--timeline", "-t", required=True, help="Path to timeline JSON file")
-    p_ck.add_argument("--strict", action="store_true", help="Exit with code 2 if any validation error is found")
+    p_ck.add_argument("--strict", action="store_true", help="Exit with code 2 if any validation error or warning is found")
     p_ck.set_defaults(func=cmd_check)
 
     # storyboard (instant ~1-2s visual pre-render preview sheet without encoding MP4)
@@ -3303,6 +3324,24 @@ def build_parser():
     p_ecl.add_argument("--clip", type=int, default=None, help="Optional clip index for per-clip override")
     p_ecl.add_argument("--reset", action="store_true", help="Clear color_adjust overrides")
     p_ecl.set_defaults(func=cmd_edit)
+
+    p_erf = ed_sub.add_parser("reframe", help="Enable/disable dynamic YuNet auto_reframe globally or per clip")
+    p_erf.add_argument("--timeline", "-t", required=True)
+    p_erf.add_argument("--mode", "-m", default="track_face", choices=["track_face", "gentle", "dynamic", "off"])
+    p_erf.add_argument("--clip", type=int, default=None, help="Optional clip index for per-clip override")
+    p_erf.add_argument("--stride", type=int, default=None, help="Optional detection stride (1..15)")
+    p_erf.set_defaults(func=cmd_edit)
+
+    p_eclp = ed_sub.add_parser("clip", help="Update per-clip j_cut_sec, l_cut_sec, crop_scale, speed, or transition")
+    p_eclp.add_argument("--timeline", "-t", required=True)
+    p_eclp.add_argument("--index", "-i", type=int, required=True, help="0-based clip index in clips[]")
+    p_eclp.add_argument("--j-cut", type=float, default=None, help="Lead-in audio overlap in seconds (e.g. 0.30)")
+    p_eclp.add_argument("--l-cut", type=float, default=None, help="Trail-out audio overlap in seconds (e.g. 0.30)")
+    p_eclp.add_argument("--crop-scale", type=float, default=None, help="Lossless 4K focal crop scale (>= 1.0)")
+    p_eclp.add_argument("--speed", type=float, default=None, help="Clip playback speed multiplier")
+    p_eclp.add_argument("--transition", default=None, help="Transition type (or 'none' for hard cut)")
+    p_eclp.add_argument("--transition-dur", type=float, default=None, help="Transition duration in seconds")
+    p_eclp.set_defaults(func=cmd_edit)
 
     p_ea = ed_sub.add_parser("audio", help="Update voice_enhance, loudnorm, or background music")
     p_ea.add_argument("--timeline", "-t", required=True)
