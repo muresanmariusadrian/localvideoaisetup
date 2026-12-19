@@ -706,7 +706,7 @@ KNOWN_TOP_LEVEL_KEYS = {
     "color_adjust", "fade_in_sec", "fade_out_sec", "bw_fade_in_sec",
     "bw_fade_out_sec", "bw_style", "color_fades", "pictures", "image_overlays",
     "b_roll", "video_overlays",
-    "loudnorm", "voice_enhance", "stabilize", "motion_blur", "audio",
+    "loudnorm", "voice_enhance", "stabilize", "motion_blur", "auto_reframe", "audio",
     "beat_sync", "enable_transition_sfx", "questions", "subtitle_style",
     "subtitle_position", "subtitle_y_pct", "subtitle_font", "subtitle_color",
     "subtitle_size", "subtitle_max_lines", "subtitle_language",
@@ -719,7 +719,7 @@ KNOWN_CLIP_KEYS = {
     "path", "start_sec", "duration_sec", "speed", "speed_ramp", "crop_scale",
     "eased_zoom", "effect", "volume", "mute", "fit_mode", "focus_xy",
     "transition_to_next", "color_grade", "color_adjust", "bw_fade",
-    "stabilize", "motion_blur", "layers", "title_overlay", "subtitles",
+    "stabilize", "motion_blur", "auto_reframe", "layers", "title_overlay", "subtitles",
     "subtitle", "subtitle_style", "j_cut_sec", "l_cut_sec",
 }
 
@@ -1690,6 +1690,7 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "color_quick_presets": sorted(COLOR_QUICK_PRESETS.keys()),
         "subtitle_styles": list(SUBTITLE_STYLES),
         "voice_enhance": ["ai_studio", "voice_isolation", "dji_studio", "subtle", "false"],
+        "auto_reframe": ["track_face", "gentle", "dynamic", "false"],
     }
     if not as_text:
         return schema

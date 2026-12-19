@@ -112,6 +112,13 @@ from broll_engine import (
     BRollOverlayManager,
     compute_broll_audio_segments,
 )
+from auto_reframe import (
+    AUTO_REFRAME_MODES,
+    ensure_yunet_model,
+    parse_auto_reframe_config,
+    reframe_cache_tag,
+    reframe_and_normalize_clip,
+)
 
 NORM_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "norm_clips")
 MATTE_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "matte_cache")
@@ -135,6 +142,7 @@ def compute_norm_cache_path(
     ffmpeg_crop_scale=1.0,
     stabilize=None,
     motion_blur=None,
+    auto_reframe=None,
 ):
     """Canonical cache path generator shared by prepare_clip_stream and _estimate_clip_info."""
     dur_val = float(duration_sec) if duration_sec is not None else None
@@ -142,10 +150,12 @@ def compute_norm_cache_path(
     stab_suffix = f"_{stab_tag}" if stab_tag != "nostab" else ""
     mb_tag = motion_blur_cache_tag(motion_blur)
     mb_suffix = f"_{mb_tag}" if mb_tag != "nomb" else ""
+    rf_tag = reframe_cache_tag(auto_reframe)
+    rf_suffix = f"_{rf_tag}" if rf_tag != "noreframe" else ""
     key = (
         f"{os.path.abspath(path)}_{int(mtime)}_{float(start_sec)}_{dur_val}_"
         f"{float(norm_speed)}_{int(target_w)}x{int(target_h)}_{int(norm_fps)}_"
-        f"{fit_mode}_{focus_xy}_{float(ffmpeg_crop_scale):.3f}{stab_suffix}{mb_suffix}_v4_vidonly"
+        f"{fit_mode}_{focus_xy}_{float(ffmpeg_crop_scale):.3f}{stab_suffix}{mb_suffix}{rf_suffix}_v4_vidonly"
     )
     norm_name = hashlib.md5(key.encode("utf-8")).hexdigest()[:14]
     return os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
@@ -415,6 +425,9 @@ def cmd_doctor(args):
         "motion_blur_modes": sorted(MOTION_BLUR_MODES.keys()),
         "neural_voice_isolation_ready": bool(ensure_rnnoise_model(allow_download=False)),
         "voice_enhance_modes": list(VOICE_ENHANCE_MODES),
+        "auto_reframe_ready": True,
+        "auto_reframe_yunet_cached": bool(ensure_yunet_model(allow_download=False)),
+        "auto_reframe_modes": sorted(AUTO_REFRAME_MODES.keys()),
         "romanian_whisper_ready": True,
     }
     if args.output:
@@ -1083,10 +1096,11 @@ def prepare_clip_stream(
     global_color_adjust=None,
     global_stabilize=None,
     global_motion_blur=None,
+    global_auto_reframe=None,
     encoder="libx264",
 ):
     """Prepares a video clip stream (with optional multi-clone `layers[]` compositing,
-    stabilization, and optical-flow motion blur), returning (meta, norm_video_path, approx_frames, frame_generator)."""
+    stabilization, dynamic auto-reframe, and optical-flow motion blur), returning (meta, norm_video_path, approx_frames, frame_generator)."""
     path = clip_cfg["path"]
     meta = inspect_media(path, detect_focus=False)
     fit_mode = clip_cfg.get("fit_mode", "smart_crop")
@@ -1098,6 +1112,7 @@ def prepare_clip_stream(
     title_overlay = clip_cfg.get("title_overlay", None)
     clip_stabilize = parse_stabilize_config(clip_cfg.get("stabilize", global_stabilize))
     clip_motion_blur = parse_motion_blur_config(clip_cfg.get("motion_blur", global_motion_blur))
+    clip_auto_reframe = parse_auto_reframe_config(clip_cfg.get("auto_reframe", global_auto_reframe))
 
     # Still photo cutaway clip inside a video timeline (supports fit_mode, zoom/Ken Burns, grading, B&W fade, transitions)
     if meta["media_type"] == "photo":
@@ -1178,23 +1193,38 @@ def prepare_clip_stream(
         ffmpeg_crop_scale=ffmpeg_crop_scale,
         stabilize=clip_stabilize,
         motion_blur=clip_motion_blur,
+        auto_reframe=clip_auto_reframe,
     )
-    normalize_video_clip(
-        path,
-        norm_path,
-        target_w=target_w,
-        target_h=target_h,
-        target_fps=norm_fps,
-        start_sec=start_sec,
-        duration_sec=duration_sec,
-        speed_factor=norm_speed,
-        fit_mode=fit_mode,
-        focus_xy=focus_xy,
-        encoder=encoder,
-        crop_scale=ffmpeg_crop_scale,
-        stabilize=clip_stabilize,
-        motion_blur=clip_motion_blur,
-    )
+    if clip_auto_reframe and not clip_stabilize:
+        reframe_and_normalize_clip(
+            path,
+            norm_path,
+            target_w=target_w,
+            target_h=target_h,
+            target_fps=norm_fps,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            speed_factor=norm_speed,
+            crop_scale=ffmpeg_crop_scale,
+            reframe_cfg=clip_auto_reframe,
+        )
+    else:
+        normalize_video_clip(
+            path,
+            norm_path,
+            target_w=target_w,
+            target_h=target_h,
+            target_fps=norm_fps,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            speed_factor=norm_speed,
+            fit_mode=fit_mode,
+            focus_xy=focus_xy,
+            encoder=encoder,
+            crop_scale=ffmpeg_crop_scale,
+            stabilize=clip_stabilize,
+            motion_blur=clip_motion_blur,
+        )
     cap_probe = cv2.VideoCapture(norm_path)
     src_v_frames = max(int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
     cap_probe.release()
@@ -1935,6 +1965,7 @@ def cmd_render(args):
     global_color_adjust = tl.get("color_adjust", None)
     global_stabilize = tl.get("stabilize", None)
     global_motion_blur = tl.get("motion_blur", None)
+    global_auto_reframe = tl.get("auto_reframe", None)
     enable_sfx = bool(tl.get("enable_transition_sfx", False))
     fade_in_tl_sec = max(0.0, float(tl.get("fade_in_sec", 0.0) or 0.0))
     fade_out_tl_sec = max(0.0, float(tl.get("fade_out_sec", 0.0) or 0.0))
@@ -2041,6 +2072,7 @@ def cmd_render(args):
                 global_color_adjust=global_color_adjust,
                 global_stabilize=global_stabilize,
                 global_motion_blur=global_motion_blur,
+                global_auto_reframe=global_auto_reframe,
                 encoder=encoder,
             )
         else:
@@ -3036,6 +3068,36 @@ def cmd_mask_preview(args):
     }, indent=2))
 
 
+def cmd_reframe(args):
+    """One-shot Dynamic Auto-Reframe (YuNet face tracking + L1 optimal-path smoothing)."""
+    in_path = os.path.abspath(args.input)
+    if not os.path.exists(in_path):
+        raise FileNotFoundError(f"Input video not found: {in_path}")
+    meta = inspect_media(in_path, detect_focus=False)
+    target_w, target_h = resolve_resolution(args.resolution, meta)
+    if args.preview:
+        target_w = max((target_w // 2) & ~1, 256)
+        target_h = max((target_h // 2) & ~1, 256)
+    target_fps = resolve_fps(args.fps, meta)
+    stem = os.path.splitext(os.path.basename(in_path))[0]
+    suffix = "_reframe_compare.mp4" if args.compare else f"_reframe_{args.mode}.mp4"
+    out_path = os.path.abspath(args.output or os.path.join(DEFAULT_EXPORT_DIR, f"{stem}{suffix}"))
+
+    res = reframe_and_normalize_clip(
+        in_path,
+        out_path,
+        target_w=target_w,
+        target_h=target_h,
+        target_fps=target_fps,
+        start_sec=float(args.start_sec or 0.0),
+        duration_sec=args.duration_sec,
+        crop_scale=float(args.crop_scale or 1.0),
+        reframe_cfg=args.mode,
+        compare_side_by_side=bool(args.compare),
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="video_studio_cli",
@@ -3310,6 +3372,20 @@ def build_parser():
     p_mp.add_argument("--preview", action="store_true", help="Sample at 50%% resolution for instant preview")
     p_mp.add_argument("--output", "-o", default=None, help="Optional output JPEG path (defaults to exports/<name>_mask_preview.jpg)")
     p_mp.set_defaults(func=cmd_mask_preview)
+
+    # reframe (dynamic YuNet + L1 optimal-path auto-reframe)
+    p_rf = sub.add_parser("reframe", help="Dynamic Auto-Reframe (YuNet face tracking + L1 optimal-path 16:9 -> 9:16)")
+    p_rf.add_argument("--input", "-i", required=True, help="Input video file (.MP4/.MOV)")
+    p_rf.add_argument("--output", "-o", default=None, help=f"Output .mp4 path (defaults to {DEFAULT_EXPORT_DIR}/<stem>_reframe_<mode>.mp4)")
+    p_rf.add_argument("--mode", "-m", default="track_face", choices=sorted(AUTO_REFRAME_MODES.keys()), help="Tracking smoothness: gentle, track_face, dynamic")
+    p_rf.add_argument("--resolution", default="9:16", help="Target aspect/resolution preset (default 9:16)")
+    p_rf.add_argument("--fps", default="source", help="Output FPS (default source)")
+    p_rf.add_argument("--crop-scale", type=float, default=1.0, help="Additional focal crop scale (default 1.0)")
+    p_rf.add_argument("--start-sec", type=float, default=0.0, help="Optional trim in-point (sec)")
+    p_rf.add_argument("--duration-sec", type=float, default=None, help="Optional trim duration (sec)")
+    p_rf.add_argument("--compare", action="store_true", help="Export side-by-side Static Center | Auto-Reframe comparison")
+    p_rf.add_argument("--preview", action="store_true", help="Fast 50%% resolution preview")
+    p_rf.set_defaults(func=cmd_reframe)
 
     # clean-cache
     p_cc = sub.add_parser("clean-cache", help="Prune old or excess normalized video cache files in models/norm_clips")
