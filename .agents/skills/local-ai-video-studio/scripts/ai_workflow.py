@@ -10,13 +10,21 @@ import re
 import unicodedata
 
 
+_RO_ASCII_MAP = str.maketrans({
+    "ă": "a", "â": "a", "î": "i", "ș": "s", "ş": "s", "ț": "t", "ţ": "t",
+    "Ă": "a", "Â": "a", "Î": "i", "Ș": "s", "Ş": "s", "Ț": "t", "Ţ": "t",
+})
+_WORD_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
 def _normalize_phrase_tokens(text):
     """Lowercases, strips Romanian diacritics/punctuation, and returns word tokens for fast retake matching."""
     if not text:
         return []
-    nfkd = unicodedata.normalize("NFKD", str(text).lower())
-    ascii_txt = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    return re.findall(r"[a-z0-9]+", ascii_txt)
+    s = str(text).translate(_RO_ASCII_MAP).lower()
+    if not s.isascii():
+        s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+    return _WORD_TOKEN_RE.findall(s)
 
 
 def parse_cut_ranges(ranges_spec):
@@ -176,26 +184,35 @@ def detect_retake_candidates(segments, cues, window_sec=45.0, min_prefix_words=3
         return []
 
     # Collect opening words for each segment in a single linear pass over sorted cues
-    sorted_cues = sorted(
-        [c for c in cues if isinstance(c, dict) and c.get("text")],
-        key=lambda c: float(c.get("start_sec", 0.0)),
-    )
+    cue_tuples = []
+    prev_s = -1.0
+    is_sorted = True
+    for c in cues:
+        if isinstance(c, dict) and c.get("text"):
+            cs = float(c.get("start_sec", 0.0))
+            ce = float(c.get("end_sec", 0.0))
+            if cs < prev_s:
+                is_sorted = False
+            prev_s = cs
+            cue_tuples.append((cs, ce, str(c["text"]).strip()))
+    if not is_sorted:
+        cue_tuples.sort(key=lambda x: x[0])
     seg_openings = []
     ci = 0
-    n_cues = len(sorted_cues)
+    n_cues = len(cue_tuples)
     for seg_a, seg_b in segments:
-        while ci < n_cues and float(sorted_cues[ci].get("end_sec", 0.0)) <= seg_a:
+        while ci < n_cues and cue_tuples[ci][1] <= seg_a:
             ci += 1
         words = []
         raw_parts = []
         j = ci
-        while j < n_cues and float(sorted_cues[j].get("start_sec", 0.0)) < seg_b and len(words) < 7:
-            txt = str(sorted_cues[j].get("text", "")).strip()
+        while j < n_cues and cue_tuples[j][0] < seg_b and len(words) < 7:
+            txt = cue_tuples[j][2]
             if txt:
                 raw_parts.append(txt)
                 words.extend(_normalize_phrase_tokens(txt))
             j += 1
-        seg_openings.append((words[:6], " ".join(raw_parts).strip()))
+        seg_openings.append((words[:6], " ".join(raw_parts)))
 
     candidates = []
     for i in range(len(segments)):
@@ -276,9 +293,10 @@ def remap_cues_to_segments(cues, segments, transition_overlaps=None):
                     "end_sec": round(tl_b, 3),
                     "text": cue["text"],
                 }
-                for opt_k in ("style", "font", "color", "size", "y_pct", "max_lines", "animation", "highlight_words"):
-                    if opt_k in cue and cue[opt_k] is not None:
-                        new_cue[opt_k] = cue[opt_k]
+                if len(cue) > 3:
+                    for opt_k in ("style", "font", "color", "size", "y_pct", "max_lines", "animation", "highlight_words"):
+                        if opt_k in cue and cue[opt_k] is not None:
+                            new_cue[opt_k] = cue[opt_k]
                 remapped.append(new_cue)
             j += 1
 
@@ -2168,6 +2186,194 @@ def edit_hook_phrase(tl, phrase, pad_sec=0.12, transition="dip_to_black", inspec
     }
 
 
+def _op_get(op, *keys, default=None):
+    """Returns the first present non-None key from `op` (supports CLI kebab/snake aliases)."""
+    for k in keys:
+        if k in op and op[k] is not None:
+            return op[k]
+    return default
+
+
+def edit_batch(tl, ops, inspect_fn=None):
+    """Applies a list of `{action, ...}` edit operations in one Python process.
+
+    Executes atomically on a deep copy of `tl` and commits changes back to `tl`
+    only if every operation succeeds.
+    """
+    import copy
+
+    if not isinstance(ops, (list, tuple)) or len(ops) == 0:
+        raise ValueError("ops must be a non-empty list of {action, ...} objects.")
+
+    working = copy.deepcopy(tl)
+    results = []
+
+    for idx, raw_op in enumerate(ops):
+        if not isinstance(raw_op, dict) or not raw_op.get("action"):
+            raise ValueError(f"batch op[{idx}] must be an object with an 'action' field.")
+        action = str(raw_op["action"]).strip().lower().replace("_", "-")
+        try:
+            if action == "add-picture":
+                r = edit_add_picture(
+                    working,
+                    path=_op_get(raw_op, "path"),
+                    start_sec=_op_get(raw_op, "start_sec", "start"),
+                    end_sec=_op_get(raw_op, "end_sec", "end"),
+                    layout=_op_get(raw_op, "layout"),
+                    x_pct=_op_get(raw_op, "x_pct"),
+                    y_pct=_op_get(raw_op, "y_pct"),
+                    width_pct=_op_get(raw_op, "width_pct"),
+                    max_height_pct=_op_get(raw_op, "max_height_pct"),
+                    caption=_op_get(raw_op, "caption"),
+                    animation=_op_get(raw_op, "animation"),
+                    frame_style=_op_get(raw_op, "frame_style"),
+                    tilt_deg=_op_get(raw_op, "tilt_deg", "tilt"),
+                    dim_background=_op_get(raw_op, "dim_background"),
+                    ken_burns=_op_get(raw_op, "ken_burns"),
+                    z_order=_op_get(raw_op, "z_order"),
+                )
+            elif action == "add-broll":
+                r = edit_add_broll(
+                    working,
+                    path=_op_get(raw_op, "path"),
+                    start_sec=_op_get(raw_op, "start_sec", "start"),
+                    end_sec=_op_get(raw_op, "end_sec", "end"),
+                    source_start_sec=_op_get(raw_op, "source_start_sec", "source_start", default=0.0),
+                    speed=_op_get(raw_op, "speed", default=1.0),
+                    layout=_op_get(raw_op, "layout", default="fullscreen"),
+                    fit_mode=_op_get(raw_op, "fit_mode", default="smart_crop"),
+                    fade_in_sec=_op_get(raw_op, "fade_in_sec", "fade_in", default=0.20),
+                    fade_out_sec=_op_get(raw_op, "fade_out_sec", "fade_out", default=0.20),
+                    volume=_op_get(raw_op, "volume", default=0.0),
+                    z_order=_op_get(raw_op, "z_order", default="below_subtitles"),
+                )
+            elif action == "add-bw-fade":
+                r = edit_add_bw_fade(
+                    working,
+                    start_sec=_op_get(raw_op, "start_sec", "start"),
+                    end_sec=_op_get(raw_op, "end_sec", "end"),
+                    mode=_op_get(raw_op, "mode", default="to_bw_and_back"),
+                    bw_style=_op_get(raw_op, "bw_style", "style", default="cinema"),
+                    fade_in_sec=_op_get(raw_op, "fade_in_sec", "fade_in"),
+                    fade_out_sec=_op_get(raw_op, "fade_out_sec", "fade_out"),
+                    intensity=_op_get(raw_op, "intensity", default=1.0),
+                    contrast=_op_get(raw_op, "contrast"),
+                    vignette=_op_get(raw_op, "vignette"),
+                    hold_after=_op_get(raw_op, "hold_after"),
+                    after_subtitles=bool(_op_get(raw_op, "after_subtitles", default=False)),
+                    intro_sec=_op_get(raw_op, "intro_sec", "intro"),
+                    outro_sec=_op_get(raw_op, "outro_sec", "outro"),
+                )
+            elif action == "add-question":
+                r = edit_add_question(
+                    working,
+                    start_sec=_op_get(raw_op, "start_sec", "start"),
+                    end_sec=_op_get(raw_op, "end_sec", "end"),
+                    text=_op_get(raw_op, "text"),
+                    y_pct=_op_get(raw_op, "y_pct"),
+                    font=_op_get(raw_op, "font"),
+                    size=_op_get(raw_op, "size"),
+                    mute_voice=_op_get(raw_op, "mute_voice"),
+                    sfx=_op_get(raw_op, "sfx"),
+                )
+            elif action == "cut-range":
+                r = edit_ripple_cut_range(
+                    working,
+                    cut_start_sec=_op_get(raw_op, "cut_start_sec", "start_sec", "start"),
+                    cut_end_sec=_op_get(raw_op, "cut_end_sec", "end_sec", "end"),
+                    inspect_fn=inspect_fn,
+                )
+            elif action == "cut-phrase":
+                r = edit_cut_phrase(
+                    working,
+                    phrase=_op_get(raw_op, "phrase"),
+                    pad_sec=_op_get(raw_op, "pad_sec", "pad", default=0.05),
+                    inspect_fn=inspect_fn,
+                )
+            elif action == "zoom-phrase":
+                r = edit_zoom_phrase(
+                    working,
+                    phrase=_op_get(raw_op, "phrase"),
+                    scale=_op_get(raw_op, "scale", default=1.28),
+                    mode=_op_get(raw_op, "mode", default="smooth"),
+                )
+            elif action == "broll-phrase":
+                r = edit_broll_phrase(
+                    working,
+                    phrase=_op_get(raw_op, "phrase"),
+                    path=_op_get(raw_op, "path"),
+                    layout=_op_get(raw_op, "layout", default="fullscreen"),
+                    source_start_sec=_op_get(raw_op, "source_start_sec", "source_start", default=0.0),
+                    speed=_op_get(raw_op, "speed", default=1.0),
+                    volume=_op_get(raw_op, "volume", default=0.0),
+                    fade_in_sec=_op_get(raw_op, "fade_in_sec", "fade_in", default=0.20),
+                    fade_out_sec=_op_get(raw_op, "fade_out_sec", "fade_out", default=0.20),
+                )
+            elif action == "hook-phrase":
+                r = edit_hook_phrase(
+                    working,
+                    phrase=_op_get(raw_op, "phrase"),
+                    pad_sec=_op_get(raw_op, "pad_sec", "pad", default=0.12),
+                    transition=_op_get(raw_op, "transition", default="dip_to_black"),
+                    inspect_fn=inspect_fn,
+                )
+            elif action == "color":
+                raw_set = _op_get(raw_op, "set_pairs", "set")
+                if isinstance(raw_set, dict):
+                    raw_set = [f"{k}={v}" for k, v in raw_set.items()]
+                r = edit_color_adjust(
+                    working,
+                    set_pairs=raw_set,
+                    quick_preset=_op_get(raw_op, "quick_preset"),
+                    clip_index=_op_get(raw_op, "clip_index", "clip"),
+                    reset=bool(_op_get(raw_op, "reset", default=False)),
+                )
+            elif action == "reframe":
+                r = edit_reframe_settings(
+                    working,
+                    mode=_op_get(raw_op, "mode", default="track_face"),
+                    clip_index=_op_get(raw_op, "clip_index", "clip"),
+                    sample_stride=_op_get(raw_op, "sample_stride", "stride"),
+                )
+            elif action == "clip":
+                clip_idx = _op_get(raw_op, "clip_index", "index")
+                if clip_idx is None:
+                    raise ValueError("clip action requires 'clip_index' (or 'index').")
+                r = edit_clip_settings(
+                    working,
+                    clip_index=clip_idx,
+                    j_cut_sec=_op_get(raw_op, "j_cut_sec", "j_cut"),
+                    l_cut_sec=_op_get(raw_op, "l_cut_sec", "l_cut"),
+                    crop_scale=_op_get(raw_op, "crop_scale"),
+                    transition=_op_get(raw_op, "transition"),
+                    transition_dur=_op_get(raw_op, "transition_dur", "transition_duration"),
+                    speed=_op_get(raw_op, "speed"),
+                )
+            elif action == "audio":
+                r = edit_audio_settings(
+                    working,
+                    voice_enhance=_op_get(raw_op, "voice_enhance", "voice"),
+                    loudnorm=_op_get(raw_op, "loudnorm"),
+                    music_path=_op_get(raw_op, "music_path", "music"),
+                    music_volume=_op_get(raw_op, "music_volume"),
+                    duck=_op_get(raw_op, "duck"),
+                )
+            else:
+                raise ValueError(f"Unknown edit action '{action}'")
+        except Exception as exc:
+            raise type(exc)(f"batch op[{idx}] ({action}) failed: {exc}") from exc
+        results.append(r)
+
+    tl.clear()
+    tl.update(working)
+    return {
+        "status": "ok",
+        "action": "batch",
+        "ops_count": len(results),
+        "results": results,
+    }
+
+
 # ==============================================================================
 # ITEM 5: UNIVERSAL SELF-DESCRIBING SCHEMA (`./studio schema`)
 # ==============================================================================
@@ -2190,7 +2396,7 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "workflow": [
             "1. analyze -i <path> --visual -o an.json",
             "2. draft -a an.json -p <preset> -o tl.json",
-            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut/zoom/broll/hook-phrase|reframe|clip|color|audio> -t tl.json",
+            "3. edit <batch|add-*|cut-range|*-phrase|reframe|clip|color|audio> -t tl.json",
             "4. check -t tl.json --strict && storyboard -t tl.json",
             "5. render -t tl.json [--preview|--around <s>]",
         ],
@@ -2200,11 +2406,11 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "bw_styles": list(BW_STYLES),
         "bw_modes": ["color_to_bw", "bw_to_color", "to_bw_and_back", "full"],
         "picture_layouts": sorted(PICTURE_LAYOUT_PRESETS.keys()),
-        "picture_animations": ["pop_in", "fade", "slide_down", "slide_up", "slide_left", "slide_right", "zoom_in"],
-        "color_quick_presets": sorted(COLOR_QUICK_PRESETS.keys()),
+        "picture_anims": ["pop_in", "fade", "slide_down", "slide_up", "slide_left", "slide_right", "zoom_in"],
+        "color_presets": sorted(COLOR_QUICK_PRESETS.keys()),
         "subtitle_styles": list(SUBTITLE_STYLES),
         "voice_enhance": ["ai_studio", "voice_isolation", "dji_studio", "subtle"],
-        "extras": "b_roll, j_cut, l_cut, auto_reframe",
+        "extras": "batch, b_roll, j_cut, l_cut, auto_reframe",
     }
     if not as_text:
         return schema
@@ -2217,8 +2423,8 @@ def build_studio_schema(presets_dict=None, as_text=False):
         f"Transitions: {', '.join(schema['transitions'])}",
         f"B&W: {', '.join(schema['bw_styles'])} | Modes: {', '.join(schema['bw_modes'])}",
         f"Layouts: {', '.join(schema['picture_layouts'])}",
-        f"Anims: {', '.join(schema['picture_animations'])}",
-        f"Color: {', '.join(schema['color_quick_presets'])} | Voice: {', '.join(schema['voice_enhance'])}",
-        "Flags: *-phrase --phrase | broll-phrase -p <mp4> | reframe -m <track_face|off> | clip -i <n> [--j-cut] | audio --voice <v>",
+        f"Anims: {', '.join(schema['picture_anims'])}",
+        f"Color: {', '.join(schema['color_presets'])} | Voice: {', '.join(schema['voice_enhance'])}",
+        "Flags: batch --ops <json|file|-> | *-phrase --phrase | reframe -m <mode> | clip -i <n> [--j-cut]",
     ]
     return "\n".join(lines)

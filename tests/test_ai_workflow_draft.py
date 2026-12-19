@@ -176,10 +176,12 @@ class TestAutoDraftWorkflow(unittest.TestCase):
             {"start_sec": i * 3.5 + 0.2, "end_sec": i * 3.5 + 2.8, "text": f"Cuvânt test numărul {i}"}
             for i in range(1000)
         ]
-        tracemalloc.start()
         t0 = time.perf_counter()
         tl, summary = build_auto_draft_timeline("hour_clip.mp4", 3600.0, silences=silences, cues=cues)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        tracemalloc.start()
+        build_auto_draft_timeline("hour_clip.mp4", 3600.0, silences=silences, cues=cues)
         _, peak_bytes = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 

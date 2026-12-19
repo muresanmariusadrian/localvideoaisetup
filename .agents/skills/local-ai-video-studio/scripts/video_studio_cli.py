@@ -105,6 +105,7 @@ from ai_workflow import (
     edit_clip_settings,
     edit_color_adjust,
     edit_audio_settings,
+    edit_batch,
     build_studio_schema,
 )
 from motion_blur import (
@@ -812,25 +813,37 @@ def cmd_edit(args):
             music_volume=args.music_volume,
             duck=args.duck,
         )
+    elif action == "batch":
+        ops_spec = str(args.ops or "").strip()
+        if ops_spec == "-":
+            raw_ops = sys.stdin.read()
+        elif os.path.isfile(ops_spec):
+            with open(ops_spec, "r", encoding="utf-8-sig") as f:
+                raw_ops = f.read()
+        else:
+            raw_ops = ops_spec
+        ops = json.loads(raw_ops)
+        res = edit_batch(tl, ops, inspect_fn=inspect_media)
     else:
         raise ValueError(f"Unknown edit action: {action}")
 
-    with open(tl_path, "w", encoding="utf-8") as f:
-        json.dump(tl, f, indent=2, ensure_ascii=False)
+    # Atomic write so a failed edit or interrupted process never corrupts the timeline file
+    tl_dir = os.path.dirname(tl_path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".tl_edit_", suffix=".tmp", dir=tl_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(tl, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_path, tl_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
 
     res["timeline_path"] = tl_path.replace("\\", "/")
     print(json.dumps(res, indent=2, ensure_ascii=False))
-
-
-def cmd_schema(args):
-    """Prints a single ~350-token self-describing studio cheat sheet for any LLM."""
-    presets = load_studio_presets()
-    as_text = bool(getattr(args, "text", False))
-    out = build_studio_schema(presets_dict=presets, as_text=as_text)
-    if as_text:
-        print(out)
-    else:
-        print(json.dumps(out, indent=2, ensure_ascii=False))
 
 
 def cmd_transcribe(args):
@@ -3351,6 +3364,11 @@ def build_parser():
     p_ea.add_argument("--music-volume", type=float, default=None)
     p_ea.add_argument("--duck", default=None, help="'true' or 'false'")
     p_ea.set_defaults(func=cmd_edit)
+
+    p_ebat = ed_sub.add_parser("batch", help="Apply a JSON list of {action, ...} edits atomically in one process")
+    p_ebat.add_argument("--timeline", "-t", required=True)
+    p_ebat.add_argument("--ops", required=True, help="JSON array string, path to .json file, or '-' for stdin")
+    p_ebat.set_defaults(func=cmd_edit)
 
     # schema (universal ~350-token self-describing cheat sheet for any LLM)
     p_sc = sub.add_parser("schema", help="Print a compact self-describing cheat sheet of all commands, presets, transitions, and options for any LLM")

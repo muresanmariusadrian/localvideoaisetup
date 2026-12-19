@@ -21,6 +21,7 @@ from ai_workflow import (
     edit_add_picture,
     edit_add_question,
     edit_audio_settings,
+    edit_batch,
     edit_color_adjust,
     edit_ripple_cut_range,
 )
@@ -201,6 +202,110 @@ class TestAtomicEditCommands(unittest.TestCase):
             dark_frm = np.full((640, 360, 3), 38, dtype=np.uint8)
             dark_out = composite_subtitle_on_frame(dark_frm, 1.0, cues, default_style="clean_minimal", default_y_pct=50)
             self.assertEqual(int(dark_out[10, 10, 0]), 38)
+
+    def test_edit_batch_atomic_commit_and_rollback(self):
+        tl = {
+            "preset": "alexandra_reel",
+            "clips": [
+                {"path": "a.mp4", "start_sec": 0.0, "duration_sec": 6.0},
+                {"path": "a.mp4", "start_sec": 7.0, "duration_sec": 6.0},
+            ],
+            "subtitles": [
+                {"start_sec": 0.5, "end_sec": 2.0, "text": "Salut prieteni"},
+                {"start_sec": 2.5, "end_sec": 4.5, "text": "Asta e secretul"},
+                {"start_sec": 6.5, "end_sec": 9.0, "text": "Încă o propoziție"},
+            ],
+        }
+        ops = [
+            {"action": "audio", "voice": "ai_studio", "loudnorm": True},
+            {"action": "color", "quick_preset": "cinema", "set": {"contrast": 10}},
+            {"action": "zoom-phrase", "phrase": "secretul", "scale": 1.25},
+            {"action": "reframe", "mode": "track_face"},
+            {"action": "clip", "index": 1, "j_cut_sec": 0.25, "crop_scale": 1.2},
+            {"action": "add_question", "start": 0.2, "end": 1.8, "text": "Ce facem?"},
+        ]
+        res = edit_batch(tl, ops)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["ops_count"], 6)
+        self.assertEqual(tl["voice_enhance"], "ai_studio")
+        self.assertEqual(tl["color_adjust"]["contrast"], 10)
+        self.assertEqual(len(tl["zoom_moments"]), 1)
+        self.assertEqual(tl["auto_reframe"], "track_face")
+        self.assertAlmostEqual(tl["clips"][1]["j_cut_sec"], 0.25, places=2)
+        self.assertEqual(len(tl["questions"]), 1)
+
+        # Atomic rollback: if op #2 fails, op #1 must NOT mutate `tl`
+        snapshot = json.dumps(tl, sort_keys=True)
+        bad_ops = [
+            {"action": "audio", "voice": "subtle"},
+            {"action": "zoom-phrase", "phrase": "fraza inexistenta xyz"},
+        ]
+        with self.assertRaises(ValueError):
+            edit_batch(tl, bad_ops)
+        self.assertEqual(json.dumps(tl, sort_keys=True), snapshot)
+
+    def test_cli_edit_batch_json_file_and_stdin(self):
+        cli_script = os.path.join(SCRIPTS_DIR, "video_studio_cli.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            vid = os.path.join(tmpdir, "v.mp4")
+            _write_clip(vid, duration_sec=6.0)
+            tl_path = os.path.join(tmpdir, "reel.json")
+            base_tl = {
+                "preset": "alexandra_reel",
+                "subtitles": [
+                    {"start_sec": 0.5, "end_sec": 2.0, "text": "Prima frază"},
+                    {"start_sec": 3.0, "end_sec": 5.0, "text": "A doua frază"},
+                ],
+                "clips": [{"path": vid, "start_sec": 0.0, "duration_sec": 6.0}],
+            }
+            with open(tl_path, "w", encoding="utf-8") as f:
+                json.dump(base_tl, f)
+
+            # 1) --ops as JSON file
+            ops_file = os.path.join(tmpdir, "ops.json")
+            with open(ops_file, "w", encoding="utf-8") as f:
+                json.dump([
+                    {"action": "audio", "voice": "dji_studio"},
+                    {"action": "zoom-phrase", "phrase": "prima fraza", "scale": 1.24},
+                    {"action": "reframe", "mode": "gentle"},
+                ], f)
+            r1 = subprocess.run(
+                [sys.executable, cli_script, "edit", "batch", "-t", tl_path, "--ops", ops_file],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            out1 = json.loads(r1.stdout)
+            self.assertEqual(out1["ops_count"], 3)
+
+            # 2) --ops via stdin '-'
+            stdin_ops = json.dumps([
+                {"action": "clip", "index": 0, "crop_scale": 1.18},
+                {"action": "color", "set": ["brightness=6"]},
+            ])
+            r2 = subprocess.run(
+                [sys.executable, cli_script, "edit", "batch", "-t", tl_path, "--ops", "-"],
+                input=stdin_ops, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+
+            # 3) Failing batch must leave timeline on disk untouched
+            with open(tl_path, "r", encoding="utf-8") as f:
+                before_fail = f.read()
+            r_bad = subprocess.run(
+                [sys.executable, cli_script, "edit", "batch", "-t", tl_path, "--ops",
+                 json.dumps([{"action": "audio", "voice": "subtle"}, {"action": "unknown-op"}])],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(r_bad.returncode, 0)
+            with open(tl_path, "r", encoding="utf-8") as f:
+                after_fail = f.read()
+            self.assertEqual(after_fail, before_fail)
+
+            final_tl = json.loads(before_fail)
+            self.assertEqual(final_tl["voice_enhance"], "dji_studio")
+            self.assertEqual(final_tl["auto_reframe"], "gentle")
+            self.assertAlmostEqual(final_tl["clips"][0]["crop_scale"], 1.18, places=2)
+            self.assertEqual(final_tl["color_adjust"]["brightness"], 6)
 
 
 if __name__ == "__main__":
