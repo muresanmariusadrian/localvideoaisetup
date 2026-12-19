@@ -59,6 +59,9 @@ from transitions_and_fx import (
     apply_video_frame_motion,
 )
 from audio_engine import (
+    VOICE_ENHANCE_MODES,
+    ensure_rnnoise_model,
+    build_voice_enhance_filter,
     build_timeline_master_audio,
     snap_clips_to_beats,
     detect_audio_silences,
@@ -410,6 +413,8 @@ def cmd_doctor(args):
         "mask_types": list(MASK_TYPES),
         "motion_blur_ready": True,
         "motion_blur_modes": sorted(MOTION_BLUR_MODES.keys()),
+        "neural_voice_isolation_ready": bool(ensure_rnnoise_model(allow_download=False)),
+        "voice_enhance_modes": list(VOICE_ENHANCE_MODES),
         "romanian_whisper_ready": True,
     }
     if args.output:
@@ -1468,32 +1473,6 @@ def prepare_clip_stream(
     return meta, norm_path, total_v_frames, _video_gen()
 
 
-def build_voice_enhance_filter(voice_enhance):
-    """Returns an FFmpeg audio filter chain tuned for clean indoor DJI Mic Mini 2 dialogue,
-    or None when disabled."""
-    if not voice_enhance:
-        return None
-    mode = "dji_studio" if voice_enhance is True else str(voice_enhance).strip().lower()
-    if mode in ("none", "off", "false", "0"):
-        return None
-    if mode == "subtle":
-        return (
-            "highpass=f=75:poles=2,"
-            "equalizer=f=380:t=q:w=1.4:g=-1.0,"
-            "equalizer=f=3400:t=q:w=1.4:g=1.2,"
-            "acompressor=threshold=-22dB:ratio=1.8:attack=15:release=150:makeup=1"
-        )
-    # Default: "dji_studio" (rumble cut + gentle warmth + apartment boxiness cut + presence + soft de-ess + smooth compression)
-    return (
-        "highpass=f=80:poles=2,"
-        "equalizer=f=180:t=q:w=1.2:g=1.8,"
-        "equalizer=f=380:t=q:w=1.4:g=-1.5,"
-        "equalizer=f=3400:t=q:w=1.3:g=1.8,"
-        "equalizer=f=7200:t=q:w=2.0:g=-1.6,"
-        "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=140:makeup=2"
-    )
-
-
 def mux_master_audio_wav(
     video_only_path,
     master_wav_path,
@@ -2403,6 +2382,7 @@ def cmd_render(args):
                 sfx_volume=sfx_vol,
                 audio_mutes=tl.get("audio_mutes"),
                 sfx_events=tl.get("sfx_events"),
+                voice_enhance=voice_enhance,
             )
             if wrote_audio:
                 if is_slice and slice_start_sec > 0.0:
@@ -2423,7 +2403,7 @@ def cmd_render(args):
                     total_dur,
                     loudnorm=loudnorm,
                     audio_bitrate=audio_bitrate,
-                    voice_enhance=voice_enhance,
+                    voice_enhance=False,
                 )
                 if os.path.exists(video_target_path) and video_target_path != args.output:
                     os.remove(video_target_path)
@@ -3210,7 +3190,7 @@ def build_parser():
 
     p_ea = ed_sub.add_parser("audio", help="Update voice_enhance, loudnorm, or background music")
     p_ea.add_argument("--timeline", "-t", required=True)
-    p_ea.add_argument("--voice", default=None, help="'dji_studio', 'subtle', or 'false'")
+    p_ea.add_argument("--voice", default=None, help="'ai_studio', 'voice_isolation', 'dji_studio', 'subtle', or 'false'")
     p_ea.add_argument("--loudnorm", default=None, help="'true' or 'false'")
     p_ea.add_argument("--music", default=None, help="Path to background music file")
     p_ea.add_argument("--music-volume", type=float, default=None)

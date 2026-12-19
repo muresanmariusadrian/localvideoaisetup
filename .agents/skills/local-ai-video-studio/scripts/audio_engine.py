@@ -365,6 +365,137 @@ def synthesize_mechanical_keyboard_sfx(duration_sec, sr=SAMPLE_RATE, chars=None,
     return out_l, out_r
 
 
+AUDIO_MODELS_DIR = os.path.join(os.path.dirname(WHISPER_CACHE_DIR), "audio")
+RNNOISE_MODEL_PATH = os.path.join(AUDIO_MODELS_DIR, "rnnoise_bd.rnnn")
+RNNOISE_MODEL_URL = "https://raw.githubusercontent.com/GregorR/rnnoise-models/master/beguiling-drafter-2018-08-30/bd.rnnn"
+VOICE_ENHANCE_MODES = ("ai_studio", "voice_isolation", "dji_studio", "subtle", "none")
+
+
+def ensure_rnnoise_model(allow_download=True):
+    """Returns path to the local ~300KB RNNoise GRU neural voice-isolation model,
+    auto-downloading it once if missing (returns None gracefully when offline)."""
+    if os.path.exists(RNNOISE_MODEL_PATH) and os.path.getsize(RNNOISE_MODEL_PATH) > 10000:
+        return RNNOISE_MODEL_PATH
+    if not allow_download:
+        return None
+    try:
+        import urllib.request
+        os.makedirs(AUDIO_MODELS_DIR, exist_ok=True)
+        tmp_path = RNNOISE_MODEL_PATH + ".tmp"
+        urllib.request.urlretrieve(RNNOISE_MODEL_URL, tmp_path)
+        if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 10000:
+            os.replace(tmp_path, RNNOISE_MODEL_PATH)
+            return RNNOISE_MODEL_PATH
+    except Exception:
+        pass
+    return None
+
+
+def escape_ffmpeg_filter_path(path):
+    """Escapes a filesystem path for FFmpeg filter options (handles Windows drive colons)."""
+    p = os.path.abspath(path).replace("\\", "/")
+    p = p.replace(":", "\\:").replace("'", "\\'")
+    return f"'{p}'"
+
+
+def build_voice_enhance_filter(voice_enhance, allow_download=True):
+    """Returns an FFmpeg audio filter chain for dialogue enhancement / local neural voice isolation:
+    - 'ai_studio': RNNoise GRU neural denoising (mix=0.82) + studio EQ + gentle compression (recommended)
+    - 'voice_isolation': aggressive RNNoise (mix=0.95) + residual afftdn + clarity EQ (noisy rooms/streets)
+    - 'dji_studio' (or True): classic EQ + de-ess + compressor for clean indoor DJI Mic 2 dialogue
+    - 'subtle': light highpass + presence + gentle compression
+    - None / False / 'none': disabled."""
+    if not voice_enhance:
+        return None
+    mode = "dji_studio" if voice_enhance is True else str(voice_enhance).strip().lower()
+    if mode in ("none", "off", "false", "0"):
+        return None
+    if mode == "subtle":
+        return (
+            "highpass=f=75:poles=2,"
+            "equalizer=f=380:t=q:w=1.4:g=-1.0,"
+            "equalizer=f=3400:t=q:w=1.4:g=1.2,"
+            "acompressor=threshold=-22dB:ratio=1.8:attack=15:release=150:makeup=1"
+        )
+    if mode in ("ai_studio", "voice_isolation", "neural", "isolate"):
+        rnn_path = ensure_rnnoise_model(allow_download=allow_download)
+        if mode in ("voice_isolation", "isolate"):
+            denoise_stage = (
+                f"arnndn=m={escape_ffmpeg_filter_path(rnn_path)}:mix=0.95,afftdn=nf=-28:tn=1"
+                if rnn_path else "afftdn=nf=-24:tn=1"
+            )
+            return (
+                "highpass=f=85:poles=2,"
+                f"{denoise_stage},"
+                "equalizer=f=240:t=q:w=1.3:g=-1.4,"
+                "equalizer=f=380:t=q:w=1.4:g=-1.8,"
+                "equalizer=f=3400:t=q:w=1.3:g=1.8,"
+                "equalizer=f=7200:t=q:w=2.0:g=-1.6,"
+                "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=140:makeup=2"
+            )
+        # ai_studio: natural neural isolation (mix=0.82 keeps natural breath/presence) + studio polish
+        denoise_stage = (
+            f"arnndn=m={escape_ffmpeg_filter_path(rnn_path)}:mix=0.82"
+            if rnn_path else "afftdn=nf=-26:tn=1"
+        )
+        return (
+            "highpass=f=80:poles=2,"
+            f"{denoise_stage},"
+            "equalizer=f=180:t=q:w=1.2:g=1.5,"
+            "equalizer=f=380:t=q:w=1.4:g=-1.6,"
+            "equalizer=f=3400:t=q:w=1.3:g=1.8,"
+            "equalizer=f=7200:t=q:w=2.0:g=-1.6,"
+            "acompressor=threshold=-20dB:ratio=2.3:attack=12:release=140:makeup=2"
+        )
+    # Default: "dji_studio"
+    return (
+        "highpass=f=80:poles=2,"
+        "equalizer=f=180:t=q:w=1.2:g=1.8,"
+        "equalizer=f=380:t=q:w=1.4:g=-1.5,"
+        "equalizer=f=3400:t=q:w=1.3:g=1.8,"
+        "equalizer=f=7200:t=q:w=2.0:g=-1.6,"
+        "acompressor=threshold=-20dB:ratio=2.4:attack=12:release=140:makeup=2"
+    )
+
+
+def process_voice_stem_ffmpeg(voice_l, voice_r, voice_enhance, sr=SAMPLE_RATE):
+    """Applies `voice_enhance` (including local RNNoise neural voice isolation) strictly to the
+    dialogue voice stem BEFORE music and keyboard SFX are mixed. Uses <15 MB RAM in native FFmpeg C."""
+    af_chain = build_voice_enhance_filter(voice_enhance)
+    if not af_chain or voice_l is None or voice_l.size == 0:
+        return voice_l, voice_r
+
+    import tempfile
+    ffmpeg_exe = get_ffmpeg_exe()
+    n_samples = int(voice_l.size)
+    with tempfile.TemporaryDirectory(prefix="vstudio_ve_") as tmp:
+        in_wav = os.path.join(tmp, "voice_in.wav")
+        out_wav = os.path.join(tmp, "voice_out.wav")
+        _write_stereo_wav(in_wav, voice_l, voice_r, sr=sr)
+        cmd = [
+            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", in_wav,
+            "-af", af_chain,
+            "-ar", str(sr),
+            "-ac", "2",
+            "-c:a", "pcm_s16le",
+            out_wav,
+        ]
+        res = subprocess.run(cmd, capture_output=True)
+        if res.returncode != 0 or not os.path.exists(out_wav):
+            return voice_l, voice_r
+        out_l, out_r = decode_stereo_pcm(out_wav, sr=sr)
+        if out_l is None or out_l.size == 0:
+            return voice_l, voice_r
+        if out_l.size >= n_samples:
+            return out_l[:n_samples], out_r[:n_samples]
+        pad = n_samples - out_l.size
+        return (
+            np.pad(out_l, (0, pad), mode="constant"),
+            np.pad(out_r, (0, pad), mode="constant"),
+        )
+
+
 def apply_jl_cuts_to_audio_segments(clip_audio_segments):
     """Applies per-clip J-cut (`j_cut_sec`: audio leads visual cut) and L-cut (`l_cut_sec`:
     audio trails visual cut) offsets to primary clip audio segments without modifying the caller's list."""
@@ -432,6 +563,7 @@ def build_timeline_master_audio(
     sfx_volume=0.36,
     audio_mutes=None,
     sfx_events=None,
+    voice_enhance=False,
 ):
     """Builds a frame-accurate master stereo WAV combining:
     1. Native audio from all video clips in the timeline (with J/L-cuts & raised-cosine crossfades),
@@ -541,6 +673,11 @@ def build_timeline_master_audio(
                 c_up = np.sin(np.linspace(0.0, np.pi * 0.5, f_up_end - f_up_start, dtype=np.float32)) ** 2
                 voice_l[f_up_start:f_up_end] *= c_up
                 voice_r[f_up_start:f_up_end] *= c_up
+
+    # 1c. Apply voice_enhance (including local RNNoise neural voice isolation) strictly to the voice stem
+    #     so background music and mechanical keyboard SFX are never suppressed or distorted.
+    if has_clip_audio and voice_enhance:
+        voice_l, voice_r = process_voice_stem_ffmpeg(voice_l, voice_r, voice_enhance, sr=SAMPLE_RATE)
 
     # 2. Mix synthesized transition SFX & custom timed SFX events (e.g. mechanical keyboard)
     sfx_l = np.zeros(total_samples, dtype=np.float32)

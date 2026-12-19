@@ -1689,7 +1689,7 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "picture_animations": ["pop_in", "fade", "slide_down", "slide_up", "slide_left", "slide_right", "zoom_in"],
         "color_quick_presets": sorted(COLOR_QUICK_PRESETS.keys()),
         "subtitle_styles": list(SUBTITLE_STYLES),
-        "voice_enhance": ["dji_studio", "subtle", "false"],
+        "voice_enhance": ["ai_studio", "voice_isolation", "dji_studio", "subtle", "false"],
     }
     if not as_text:
         return schema
