@@ -1073,3 +1073,43 @@ def compact_cues_for_llm(cues):
             "text": c.get("text", ""),
         })
     return out
+
+
+def measure_audio_loudness_ebur128(media_path):
+    """Measures integrated loudness (LUFS) and true peak (dBTP) via FFmpeg `ebur128=peak=true`.
+
+    Returns {'integrated_lufs': float|None, 'true_peak_dbtp': float|None, 'audio_clipped': bool}.
+    """
+    import re
+
+    cmd = [
+        get_ffmpeg_exe(),
+        "-hide_banner",
+        "-nostats",
+        "-i", os.path.abspath(media_path),
+        "-vn",
+        "-filter_complex", "ebur128=peak=true",
+        "-f", "null",
+        "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    stderr = res.stderr or ""
+    idx = stderr.rfind("Summary:")
+    summary_txt = stderr[idx:] if idx >= 0 else stderr
+
+    lufs = None
+    m_i = re.search(r"Integrated loudness:\s*[\r\n]+\s*I:\s*([+-]?\d+(?:\.\d+)?)\s*LUFS", summary_txt)
+    if m_i:
+        lufs = round(float(m_i.group(1)), 2)
+
+    true_peak = None
+    m_tp = re.search(r"True peak:\s*[\r\n]+\s*Peak:\s*([+-]?\d+(?:\.\d+)?|-inf)\s*dBFS", summary_txt, re.IGNORECASE)
+    if m_tp and m_tp.group(1).lower() != "-inf":
+        true_peak = round(float(m_tp.group(1)), 2)
+
+    clipped = bool(true_peak is not None and true_peak > -0.1)
+    return {
+        "integrated_lufs": lufs,
+        "true_peak_dbtp": true_peak,
+        "audio_clipped": clipped,
+    }

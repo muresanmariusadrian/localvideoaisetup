@@ -65,6 +65,7 @@ from audio_engine import (
     build_timeline_master_audio,
     snap_clips_to_beats,
     detect_audio_silences,
+    measure_audio_loudness_ebur128,
     transcribe_media_ro,
     compact_cues_for_llm,
     write_srt_file,
@@ -1762,6 +1763,13 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
         if not in_fade and not has_dip:
             unexpected_black_frames.append(bf)
 
+    audio_qc = {"integrated_lufs": None, "true_peak_dbtp": None, "audio_clipped": False}
+    if meta.get("has_audio", False):
+        try:
+            audio_qc = measure_audio_loudness_ebur128(video_path)
+        except Exception:
+            pass
+
     recommendations = []
     if len(unexpected_black_frames) > 0:
         recommendations.append(
@@ -1771,6 +1779,10 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
     if len(abrupt_jumps) > 2:
         recommendations.append(
             f"Detected {len(abrupt_jumps)} high luminance jump(s). Consider using 'dip_to_black', 'luma_fade', or 'crossfade' with transition_duration_sec >= 0.45."
+        )
+    if audio_qc.get("audio_clipped"):
+        recommendations.append(
+            f"Detected audio clipping (true peak {audio_qc['true_peak_dbtp']} dBTP > -0.1 dBTP). Enable loudnorm=true or reduce audio gain."
         )
     if not recommendations:
         recommendations.append("All automated signal checks passed. Inspect the contact sheet visually via view_file to verify subject framing and transition aesthetics.")
@@ -1799,6 +1811,9 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
             "overexposed_frames_count": len(overexposed_frames),
             "abrupt_luma_jumps_count": len(abrupt_jumps),
             "abrupt_luma_jumps": abrupt_jumps[:10],
+            "integrated_lufs": audio_qc["integrated_lufs"],
+            "true_peak_dbtp": audio_qc["true_peak_dbtp"],
+            "audio_clipped": audio_qc["audio_clipped"],
         },
         "recommendations": recommendations,
     }
@@ -2614,6 +2629,9 @@ def cmd_render(args):
                 "metrics": {
                     "black_frames_count": validation_report.get("metrics", {}).get("black_frames_count", 0),
                     "mean_luma": validation_report.get("metrics", {}).get("mean_luma", 0.0),
+                    "integrated_lufs": validation_report.get("metrics", {}).get("integrated_lufs"),
+                    "true_peak_dbtp": validation_report.get("metrics", {}).get("true_peak_dbtp"),
+                    "audio_clipped": validation_report.get("metrics", {}).get("audio_clipped", False),
                 },
             },
         }
