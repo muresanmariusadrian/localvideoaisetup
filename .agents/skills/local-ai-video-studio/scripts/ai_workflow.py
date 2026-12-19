@@ -245,6 +245,70 @@ def detect_retake_candidates(segments, cues, window_sec=45.0, min_prefix_words=3
     return candidates
 
 
+_BLOOPER_PHRASES = (
+    "inca o data",
+    "doi trei",
+    "stai ca",
+    "e ok",
+    "nu esti bun",
+    "hai inca",
+    "one more time",
+    "try again",
+)
+
+
+def detect_blooper_candidates(segments, cues):
+    """Detects Romanian/English setup & wrap-up blooper chatter segments in O(N + M) linear time.
+
+    Matches diacritic-insensitive whole-word phrases (e.g. 'încă o dată', 'doi, trei',
+    'stai că', 'e ok?', 'nu ești bun', 'hai încă', 'one more time', 'try again').
+    """
+    if not segments or not cues:
+        return []
+
+    cue_tuples = []
+    prev_s = -1.0
+    is_sorted = True
+    for c in cues:
+        if isinstance(c, dict) and c.get("text"):
+            cs = float(c.get("start_sec", 0.0))
+            ce = float(c.get("end_sec", 0.0))
+            if cs < prev_s:
+                is_sorted = False
+            prev_s = cs
+            cue_tuples.append((cs, ce, str(c["text"]).strip()))
+    if not is_sorted:
+        cue_tuples.sort(key=lambda x: x[0])
+
+    candidates = []
+    ci = 0
+    n_cues = len(cue_tuples)
+    for idx, (seg_a, seg_b) in enumerate(segments):
+        while ci < n_cues and cue_tuples[ci][1] <= seg_a:
+            ci += 1
+        words = []
+        raw_parts = []
+        j = ci
+        while j < n_cues and cue_tuples[j][0] < seg_b:
+            txt = cue_tuples[j][2]
+            if txt:
+                raw_parts.append(txt)
+                words.extend(_normalize_phrase_tokens(txt))
+            j += 1
+        if not words:
+            continue
+        padded = f" {' '.join(words)} "
+        matched = [p for p in _BLOOPER_PHRASES if f" {p} " in padded]
+        if matched:
+            candidates.append({
+                "segment_index": idx,
+                "range": f"{seg_a:.2f}-{seg_b:.2f}",
+                "matched_phrases": matched,
+                "text": " ".join(raw_parts)[:80],
+            })
+    return candidates
+
+
 def remap_cues_to_segments(cues, segments, transition_overlaps=None):
     """Maps source-timestamp subtitle cues onto kept timeline segments in O(N + M) linear time.
 
@@ -320,6 +384,8 @@ def build_auto_draft_timeline(
     exclude_ranges=None,
     detect_retakes=True,
     drop_retakes=False,
+    detect_bloopers=True,
+    drop_bloopers=False,
 ):
     """Builds a minimal, preset-driven draft Timeline JSON + compact LLM summary locally.
 
@@ -354,6 +420,16 @@ def build_auto_draft_timeline(
             dropped_retakes = [r for r in retakes if r["earlier_index"] in drop_indices]
             segments = kept
             retakes = []
+
+    bloopers = detect_blooper_candidates(segments, cues) if detect_bloopers else []
+    dropped_bloopers = []
+    if drop_bloopers and bloopers:
+        blooper_indices = {b["segment_index"] for b in bloopers}
+        kept = [seg for idx, seg in enumerate(segments) if idx not in blooper_indices]
+        if kept:
+            dropped_bloopers = [b for b in bloopers if b["segment_index"] in blooper_indices]
+            segments = kept
+            bloopers = []
 
     cycle = [float(x) for x in (crop_cycle or (1.0, 1.16, 1.28, 1.16)) if float(x) >= 1.0]
     if not cycle:
@@ -412,6 +488,8 @@ def build_auto_draft_timeline(
         "clips_summary": clips_summary[:30],
         "retake_candidates": retakes[:10],
         "dropped_retakes_count": len(dropped_retakes),
+        "blooper_candidates": bloopers[:10],
+        "dropped_bloopers_count": len(dropped_bloopers),
     }
     return timeline, summary
 

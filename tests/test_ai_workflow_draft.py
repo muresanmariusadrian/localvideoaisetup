@@ -190,6 +190,43 @@ class TestAutoDraftWorkflow(unittest.TestCase):
         self.assertLess(elapsed_ms, 50.0, f"Auto-draft took {elapsed_ms:.1f}ms (expected <50ms)")
         self.assertLess(peak_bytes / (1024 * 1024), 3.0, f"Peak memory {peak_bytes / (1024*1024):.2f}MB (expected <3MB)")
 
+    def test_blooper_chatter_detection_and_drop_flag(self):
+        silences = [
+            {"start_sec": 3.0, "end_sec": 4.5, "duration_sec": 1.5},
+            {"start_sec": 8.0, "end_sec": 9.5, "duration_sec": 1.5},
+            {"start_sec": 13.0, "end_sec": 14.5, "duration_sec": 1.5},
+            {"start_sec": 18.0, "end_sec": 19.5, "duration_sec": 1.5},
+        ]
+        cues = [
+            {"start_sec": 0.4, "end_sec": 2.6, "text": "A, încă o dată, stai că doi, trei și..."},
+            {"start_sec": 4.8, "end_sec": 7.6, "text": "Vitamina D susține imunitatea zilnic."},
+            {"start_sec": 9.8, "end_sec": 12.6, "text": "One more time, let's try again."},
+            {"start_sec": 14.8, "end_sec": 17.6, "text": "Doza recomandată este după masă."},
+            {"start_sec": 19.8, "end_sec": 22.4, "text": "E ok? Nu, nu ești bun, hai încă o dată."},
+        ]
+        # Default (drop_bloopers=False): flags bloopers without dropping (backward-compatible)
+        tl_keep, sum_keep = build_auto_draft_timeline(
+            "clip.mp4", 23.0, silences=silences, cues=cues, drop_retakes=True, drop_bloopers=False
+        )
+        self.assertEqual(sum_keep["clip_count"], 5)
+        self.assertEqual(sum_keep["dropped_bloopers_count"], 0)
+        self.assertEqual(len(sum_keep["blooper_candidates"]), 3)
+        flagged_idx = [b["segment_index"] for b in sum_keep["blooper_candidates"]]
+        self.assertEqual(flagged_idx, [0, 2, 4])
+        self.assertIn("inca o data", sum_keep["blooper_candidates"][0]["matched_phrases"])
+        self.assertIn("one more time", sum_keep["blooper_candidates"][1]["matched_phrases"])
+        self.assertIn("e ok", sum_keep["blooper_candidates"][2]["matched_phrases"])
+
+        # With drop_bloopers=True: drops all 3 chatter segments and remaps surviving subtitles
+        tl_drop, sum_drop = build_auto_draft_timeline(
+            "clip.mp4", 23.0, silences=silences, cues=cues, drop_retakes=True, drop_bloopers=True
+        )
+        self.assertEqual(sum_drop["clip_count"], 2)
+        self.assertEqual(sum_drop["dropped_bloopers_count"], 3)
+        self.assertEqual(sum_drop["blooper_candidates"], [])
+        texts = [c["text"] for c in tl_drop["subtitles"]]
+        self.assertEqual(texts, ["Vitamina D susține imunitatea zilnic.", "Doza recomandată este după masă."])
+
 
 if __name__ == "__main__":
     unittest.main()

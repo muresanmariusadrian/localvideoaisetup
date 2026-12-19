@@ -25,7 +25,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    ./studio draft --analysis "projects/c0023_analysis.json" --preset alexandra_reel --output "projects/c0023_draft.json"
    ```
    - `analyze` runs `inspect` + FFmpeg `silencedetect` + Romanian Whisper auto-chunked to **1-line, max 4-word cues** in one command (use `--no-transcribe` for silent B-roll). Add `--visual` for a low-RAM keyframe contact sheet + `recommended_focus_xy` + `best_cover_timestamps` + exposure/motion hints; pass a **folder** path to index an entire shoot into one visual sheet + compact clip table.
-   - `draft` runs 100% locally in <2ms to auto-cut dead air/pauses, alternate lossless 4K `crop_scale` (`1.0 → 1.16 → 1.28`), flag/drop retakes (`--drop-retakes`), and ripple-remap all subtitle timestamps into a ready-to-render `projects/<name>.json`.
+   - `draft` runs 100% locally in <2ms to auto-cut dead air/pauses, alternate lossless 4K `crop_scale` (`1.0 → 1.16 → 1.28`), flag/drop retakes (`--drop-retakes`) and blooper chatter (`--drop-bloopers`), and ripple-remap all subtitle timestamps into a ready-to-render `projects/<name>.json`.
 
 2. **Write Minimal Preset-Based Timeline JSON** → `projects/<name>.json` (see [references/timeline_schema.md](references/timeline_schema.md)):
    - Start with `"preset": "alexandra_reel"` or `"preset": "sony_cinema_reel"` (inherits resolution, 25fps, tone, subtitle style, and question styling).

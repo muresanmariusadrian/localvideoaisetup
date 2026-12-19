@@ -633,6 +633,8 @@ def cmd_draft(args):
         exclude_ranges=getattr(args, "cut_ranges", None),
         detect_retakes=True,
         drop_retakes=bool(getattr(args, "drop_retakes", False)),
+        detect_bloopers=True,
+        drop_bloopers=bool(getattr(args, "drop_bloopers", False)),
     )
 
     out_path = getattr(args, "output", None)
@@ -3204,6 +3206,7 @@ def build_parser():
     p_dr.add_argument("--pad", type=float, default=0.18, help="Speech breath padding in seconds around cuts (default 0.18)")
     p_dr.add_argument("--cut-ranges", default=None, help="Extra source ranges to cut out, e.g. '0.0-3.5,14.0-19.2'")
     p_dr.add_argument("--drop-retakes", action="store_true", help="Automatically drop earlier false-start retake segments")
+    p_dr.add_argument("--drop-bloopers", action="store_true", help="Automatically drop detected Romanian/English setup/wrap-up blooper chatter segments")
     p_dr.add_argument("--silence-db", type=float, default=-34.0, help="FFmpeg silencedetect threshold in dB (when using --input)")
     p_dr.add_argument("--language", "-l", default="ro", help="Language code for Whisper (when using --input)")
     p_dr.add_argument("--model", "-m", default="large-v3-turbo", choices=["tiny", "base", "small", "medium", "large-v3", "large-v3-turbo"], help="Whisper model size")
