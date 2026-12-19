@@ -1983,11 +1983,11 @@ def build_studio_schema(presets_dict=None, as_text=False):
     schema = {
         "studio": "local-ai-video-studio",
         "workflow": [
-            "1. analyze --input <clip_or_folder> --visual --output projects/an.json",
-            "2. draft --analysis projects/an.json --preset <preset> --output projects/tl.json",
-            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut-phrase|zoom-phrase|broll-phrase|hook-phrase|color|audio> -t projects/tl.json ...",
-            "4. check -t projects/tl.json --strict  &&  storyboard -t projects/tl.json",
-            "5. render -t projects/tl.json [--preview | --around <sec>]",
+            "1. analyze -i <clip|dir> --visual -o an.json",
+            "2. draft --analysis an.json --preset <p> -o tl.json",
+            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|cut-phrase|zoom-phrase|broll-phrase|hook-phrase|color|audio> -t tl.json",
+            "4. check -t tl.json --strict && storyboard -t tl.json",
+            "5. render -t tl.json [--preview|--around <s>]",
         ],
         "presets": presets,
         "resolutions": ["9:16", "9:16_4k", "4:5", "1:1", "16:9", "4k", "source"],
@@ -1995,13 +1995,11 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "bw_styles": list(BW_STYLES),
         "bw_modes": ["color_to_bw", "bw_to_color", "to_bw_and_back", "full"],
         "picture_layouts": sorted(PICTURE_LAYOUT_PRESETS.keys()),
-        "b_roll_layouts": ["fullscreen", "pip_top_right", "pip_top_left", "pip_bottom_right", "pip_bottom_left", "split_top", "top_card"],
-        "clip_audio_overlaps": ["j_cut_sec", "l_cut_sec"],
         "picture_animations": ["pop_in", "fade", "slide_down", "slide_up", "slide_left", "slide_right", "zoom_in"],
         "color_quick_presets": sorted(COLOR_QUICK_PRESETS.keys()),
         "subtitle_styles": list(SUBTITLE_STYLES),
-        "voice_enhance": ["ai_studio", "voice_isolation", "dji_studio", "subtle", "false"],
-        "auto_reframe": ["track_face", "gentle", "dynamic", "false"],
+        "voice_enhance": ["ai_studio", "voice_isolation", "dji_studio", "subtle"],
+        "extras": "b_roll[], j_cut_sec, l_cut_sec, auto_reframe",
     }
     if not as_text:
         return schema
