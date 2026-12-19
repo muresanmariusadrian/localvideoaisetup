@@ -705,6 +705,7 @@ KNOWN_TOP_LEVEL_KEYS = {
     "export_quality", "encoder", "crf", "x264_preset", "color_grade",
     "color_adjust", "fade_in_sec", "fade_out_sec", "bw_fade_in_sec",
     "bw_fade_out_sec", "bw_style", "color_fades", "pictures", "image_overlays",
+    "b_roll", "video_overlays",
     "loudnorm", "voice_enhance", "stabilize", "motion_blur", "audio",
     "beat_sync", "enable_transition_sfx", "questions", "subtitle_style",
     "subtitle_position", "subtitle_y_pct", "subtitle_font", "subtitle_color",
@@ -719,7 +720,7 @@ KNOWN_CLIP_KEYS = {
     "eased_zoom", "effect", "volume", "mute", "fit_mode", "focus_xy",
     "transition_to_next", "color_grade", "color_adjust", "bw_fade",
     "stabilize", "motion_blur", "layers", "title_overlay", "subtitles",
-    "subtitle", "subtitle_style",
+    "subtitle", "subtitle_style", "j_cut_sec", "l_cut_sec",
 }
 
 
@@ -874,6 +875,27 @@ def check_timeline(raw_tl, resolve_fn=None):
         if lay and lay not in PICTURE_LAYOUT_PRESETS:
             hint = difflib.get_close_matches(lay, sorted(PICTURE_LAYOUT_PRESETS.keys()), n=1, cutoff=0.5)
             warnings.append(f"pictures[{pi}] unknown layout '{lay}'" + (f" (did you mean '{hint[0]}'?)" if hint else ""))
+
+    # Validate b_roll[] / video_overlays[]
+    from broll_engine import BROLL_LAYOUTS
+    broll_items = list(tl.get("b_roll") or []) + list(tl.get("video_overlays") or [])
+    for bi, br in enumerate(broll_items):
+        if not isinstance(br, dict):
+            errors.append(f"b_roll[{bi}] must be an object.")
+            continue
+        bp = br.get("path")
+        if not bp or not os.path.exists(str(bp)):
+            errors.append(f"b_roll[{bi}].path not found: {bp}")
+        bs0 = float(br.get("start_sec", 0.0) or 0.0)
+        bs1 = float(br.get("end_sec", 0.0) or 0.0)
+        if bs1 <= bs0:
+            errors.append(f"b_roll[{bi}] end_sec ({bs1}) must be > start_sec ({bs0}).")
+        elif total_dur > 0 and bs0 > total_dur:
+            warnings.append(f"b_roll[{bi}] starts at {bs0:.2f}s after timeline ends ({total_dur:.2f}s).")
+        blay = str(br.get("layout", "fullscreen") or "fullscreen").strip().lower()
+        if blay not in BROLL_LAYOUTS:
+            hint = difflib.get_close_matches(blay, list(BROLL_LAYOUTS), n=1, cutoff=0.5)
+            warnings.append(f"b_roll[{bi}] unknown layout '{blay}'" + (f" (did you mean '{hint[0]}'?)" if hint else ""))
 
     # Validate color_fades[]
     color_fades = tl.get("color_fades") or []
@@ -1077,6 +1099,10 @@ def render_timeline_storyboard(
     pictures = list(tl.get("pictures") or []) + list(tl.get("image_overlays") or [])
     below_pics = [p for p in pictures if isinstance(p, dict) and str(p.get("z_order", "below_subtitles")).lower() != "above_subtitles"]
     above_pics = [p for p in pictures if isinstance(p, dict) and str(p.get("z_order", "")).lower() == "above_subtitles"]
+    broll_items = list(tl.get("b_roll") or []) + list(tl.get("video_overlays") or [])
+    from broll_engine import BRollOverlayManager
+    below_broll_mgr = BRollOverlayManager(broll_items, pw, ph, global_color_adjust=global_ca, z_filter="below_subtitles")
+    above_broll_mgr = BRollOverlayManager(broll_items, pw, ph, global_color_adjust=global_ca, z_filter="above_subtitles")
     subtitle_cues = list(tl.get("subtitles") or [])
 
     # Open VideoCapture handles lazily per unique source video and release all in finally
@@ -1146,7 +1172,9 @@ def render_timeline_storyboard(
                 cur_c = min(tot_c - 1, int(round(local_t * target_fps)))
                 frm = apply_clip_bw_fade(frm, cur_c, tot_c, target_fps, c.get("bw_fade"))
 
-            # Timeline-level B&W fades, pictures[], and subtitles[]
+            # Timeline-level B&W fades, b_roll[], pictures[], and subtitles[]
+            if below_broll_mgr:
+                frm = below_broll_mgr.composite(frm, t_now, frame_idx=i)
             if pre_cf:
                 frm = apply_color_fades(frm, t_now, pre_cf)
             tl_bw = 0.0
@@ -1176,6 +1204,8 @@ def render_timeline_storyboard(
                 )
             if above_pics:
                 frm = composite_pictures_on_frame(frm, t_now, above_pics)
+            if above_broll_mgr:
+                frm = above_broll_mgr.composite(frm, t_now, frame_idx=i)
             if post_cf:
                 frm = apply_color_fades(frm, t_now, post_cf)
 
@@ -1189,6 +1219,8 @@ def render_timeline_storyboard(
     finally:
         for cap in caps.values():
             cap.release()
+        below_broll_mgr.close_all()
+        above_broll_mgr.close_all()
         photo_cache.clear()
 
     out_abs = os.path.abspath(output_jpg_path)
@@ -1337,6 +1369,53 @@ def edit_add_bw_fade(
     if not changes:
         raise ValueError("Provide --start (with optional --end) and/or --intro / --outro.")
     return {"status": "ok", "action": "add_bw_fade", "changes": changes, "added": added}
+
+
+def edit_add_broll(
+    tl,
+    path,
+    start_sec,
+    end_sec,
+    source_start_sec=0.0,
+    speed=1.0,
+    layout="fullscreen",
+    fit_mode="smart_crop",
+    fade_in_sec=0.20,
+    fade_out_sec=0.20,
+    volume=0.0,
+    z_order="below_subtitles",
+):
+    """Atomically appends a moving video B-roll overlay to `tl['b_roll']` (keeps A-roll audio uninterrupted)."""
+    s0 = max(0.0, float(start_sec))
+    s1 = float(end_sec)
+    if s1 <= s0:
+        raise ValueError(f"end_sec ({s1}) must be > start_sec ({s0}).")
+    entry = {
+        "path": os.path.abspath(path).replace("\\", "/") if os.path.exists(str(path)) else str(path),
+        "start_sec": round(s0, 3),
+        "end_sec": round(s1, 3),
+        "layout": str(layout or "fullscreen").strip().lower(),
+    }
+    if source_start_sec and float(source_start_sec) > 0.0:
+        entry["source_start_sec"] = round(float(source_start_sec), 3)
+    if speed is not None and abs(float(speed) - 1.0) > 1e-3:
+        entry["speed"] = round(float(speed), 3)
+    if fit_mode and str(fit_mode).strip().lower() != "smart_crop":
+        entry["fit_mode"] = str(fit_mode).strip().lower()
+    if fade_in_sec is not None and abs(float(fade_in_sec) - 0.20) > 1e-3:
+        entry["fade_in_sec"] = round(max(0.0, float(fade_in_sec)), 3)
+    if fade_out_sec is not None and abs(float(fade_out_sec) - 0.20) > 1e-3:
+        entry["fade_out_sec"] = round(max(0.0, float(fade_out_sec)), 3)
+    if volume is not None and float(volume) > 0.001:
+        entry["volume"] = round(float(volume), 3)
+    if z_order and str(z_order).strip().lower() != "below_subtitles":
+        entry["z_order"] = str(z_order).strip().lower()
+
+    brolls = list(tl.get("b_roll") or [])
+    brolls.append(entry)
+    brolls.sort(key=lambda b: float(b.get("start_sec", 0.0)))
+    tl["b_roll"] = brolls
+    return {"status": "ok", "action": "add_broll", "b_roll_count": len(brolls), "added": entry}
 
 
 def edit_add_question(tl, start_sec, end_sec, text, y_pct=None, font=None, size=None, mute_voice=None, sfx=None):
@@ -1494,7 +1573,7 @@ def edit_ripple_cut_range(tl, cut_start_sec, cut_end_sec, inspect_fn=None):
         raise ValueError("Cut range would remove every clip in the timeline.")
 
     tl["clips"] = new_clips
-    for track_key in ("subtitles", "pictures", "image_overlays", "color_fades", "questions", "zoom_moments", "audio_mutes", "sfx_events"):
+    for track_key in ("subtitles", "pictures", "image_overlays", "b_roll", "video_overlays", "color_fades", "questions", "zoom_moments", "audio_mutes", "sfx_events"):
         if isinstance(tl.get(track_key), list):
             tl[track_key] = _ripple_shift_timed_list(tl[track_key], c0, c1)
 
@@ -1595,7 +1674,7 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "workflow": [
             "1. analyze --input <clip_or_folder> --visual --output projects/an.json",
             "2. draft --analysis projects/an.json --preset <preset> --output projects/tl.json",
-            "3. edit <add-picture|add-bw-fade|add-question|cut-range|color|audio> -t projects/tl.json ...",
+            "3. edit <add-picture|add-broll|add-bw-fade|add-question|cut-range|color|audio> -t projects/tl.json ...",
             "4. check -t projects/tl.json --strict  &&  storyboard -t projects/tl.json",
             "5. render -t projects/tl.json [--preview | --around <sec>]",
         ],
@@ -1605,6 +1684,8 @@ def build_studio_schema(presets_dict=None, as_text=False):
         "bw_styles": list(BW_STYLES),
         "bw_modes": ["color_to_bw", "bw_to_color", "to_bw_and_back", "full"],
         "picture_layouts": sorted(PICTURE_LAYOUT_PRESETS.keys()),
+        "b_roll_layouts": ["fullscreen", "pip_top_right", "pip_top_left", "pip_bottom_right", "pip_bottom_left", "split_top", "top_card"],
+        "clip_audio_overlaps": ["j_cut_sec", "l_cut_sec"],
         "picture_animations": ["pop_in", "fade", "slide_down", "slide_up", "slide_left", "slide_right", "zoom_in"],
         "color_quick_presets": sorted(COLOR_QUICK_PRESETS.keys()),
         "subtitle_styles": list(SUBTITLE_STYLES),

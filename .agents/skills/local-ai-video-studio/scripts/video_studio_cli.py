@@ -90,6 +90,7 @@ from ai_workflow import (
     check_timeline,
     render_timeline_storyboard,
     edit_add_picture,
+    edit_add_broll,
     edit_add_bw_fade,
     edit_add_question,
     edit_ripple_cut_range,
@@ -102,6 +103,11 @@ from motion_blur import (
     parse_motion_blur_config,
     motion_blur_cache_tag,
     apply_motion_blur_to_video,
+)
+from broll_engine import (
+    BROLL_LAYOUTS,
+    BRollOverlayManager,
+    compute_broll_audio_segments,
 )
 
 NORM_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "norm_clips")
@@ -682,6 +688,21 @@ def cmd_edit(args):
             tilt_deg=args.tilt,
             dim_background=args.dim_background,
             ken_burns=args.ken_burns,
+            z_order=args.z_order,
+        )
+    elif action == "add-broll":
+        res = edit_add_broll(
+            tl,
+            path=args.path,
+            start_sec=args.start,
+            end_sec=args.end,
+            source_start_sec=args.source_start,
+            speed=args.speed,
+            layout=args.layout,
+            fit_mode=args.fit_mode,
+            fade_in_sec=args.fade_in,
+            fade_out_sec=args.fade_out,
+            volume=args.volume,
             z_order=args.z_order,
         )
     elif action == "add-bw-fade":
@@ -2074,12 +2095,15 @@ def cmd_render(args):
                 "source_path": clip_cfg["path"],
                 "source_start_sec": clip_src_start,
                 "source_duration_sec": clip_src_dur,
+                "source_total_duration_sec": meta.get("duration_sec"),
                 "speed_factor": clip_speed,
                 "norm_path": norm_path,
                 "timeline_start_sec": clip_start_sec,
                 "timeline_dur_sec": clip_dur_sec,
                 "fade_in_sec": fade_in_sec,
                 "fade_out_sec": fade_out_sec,
+                "j_cut_sec": float(clip_cfg.get("j_cut_sec", 0.0) or 0.0),
+                "l_cut_sec": float(clip_cfg.get("l_cut_sec", 0.0) or 0.0),
                 "volume": float(clip_cfg.get("volume", 1.0)),
                 "mute": bool(clip_cfg.get("mute", False)),
             })
@@ -2156,6 +2180,10 @@ def cmd_render(args):
     else:
         slice_expected_frames = max(total_expected_frames, 1)
 
+    broll_items = list(tl.get("b_roll") or []) + list(tl.get("video_overlays") or [])
+    if broll_items:
+        clip_audio_segments.extend(compute_broll_audio_segments(broll_items))
+
     has_music = bool(audio_cfg and isinstance(audio_cfg, dict) and audio_cfg.get("path") and os.path.exists(audio_cfg.get("path", "")))
     has_sfx_events = bool(tl.get("sfx_events"))
     needs_audio_mux = has_music or bool(clip_audio_segments) or has_sfx_events or (enable_sfx and len(clips) > 1)
@@ -2195,6 +2223,12 @@ def cmd_render(args):
             p for p in pictures
             if isinstance(p, dict) and str(p.get("z_order", "") or "").strip().lower() == "above_subtitles"
         ]
+        below_sub_broll = BRollOverlayManager(
+            broll_items, target_w, target_h, global_color_adjust=global_color_adjust, z_filter="below_subtitles"
+        )
+        above_sub_broll = BRollOverlayManager(
+            broll_items, target_w, target_h, global_color_adjust=global_color_adjust, z_filter="above_subtitles"
+        )
 
         def _write_frame(frm):
             nonlocal last_pct_emitted, abs_frame_idx, detected_face_xy
@@ -2220,6 +2254,8 @@ def cmd_render(args):
                         tl_bw_amt = max(tl_bw_amt, u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
                 if tl_bw_amt > 0.002:
                     frm = apply_bw_blend(frm, tl_bw_amt, bw_style=global_bw_style)
+                if below_sub_broll:
+                    frm = below_sub_broll.composite(frm, t_now, frame_idx=abs_frame_idx)
                 if below_sub_pictures:
                     frm = composite_pictures_on_frame(frm, t_now, below_sub_pictures)
                 if subtitle_cues:
@@ -2237,6 +2273,8 @@ def cmd_render(args):
                     )
                 if above_sub_pictures:
                     frm = composite_pictures_on_frame(frm, t_now, above_sub_pictures)
+                if above_sub_broll:
+                    frm = above_sub_broll.composite(frm, t_now, frame_idx=abs_frame_idx)
                 if post_color_fades:
                     frm = apply_color_fades(frm, t_now, post_color_fades)
                 if post_zooms:
@@ -2263,83 +2301,87 @@ def cmd_render(args):
         prev_tail = []
         prev_trans_type = "crossfade"
 
-        for pc in prepared_clips:
-            idx = pc["idx"]
-            expected_in = pc["overlap_in_expected"]
-            overlap_out = pc["overlap_out"]
-            trans_out_type = pc["trans_out_type"]
-            frame_iter = pc["frame_gen"]
+        try:
+            for pc in prepared_clips:
+                idx = pc["idx"]
+                expected_in = pc["overlap_in_expected"]
+                overlap_out = pc["overlap_out"]
+                trans_out_type = pc["trans_out_type"]
+                frame_iter = pc["frame_gen"]
 
-            if frame_iter is None:
-                prev_tail = []
-                prev_trans_type = trans_out_type
-                abs_frame_idx = pc["clip_start_frame"] + pc["total_c_frames"] - overlap_out
-                if is_slice and pc["clip_start_frame"] >= win_end_frame:
-                    break
-                continue
+                if frame_iter is None:
+                    prev_tail = []
+                    prev_trans_type = trans_out_type
+                    abs_frame_idx = pc["clip_start_frame"] + pc["total_c_frames"] - overlap_out
+                    if is_slice and pc["clip_start_frame"] >= win_end_frame:
+                        break
+                    continue
 
-            overlap_in = len(prev_tail)
-            # If the preceding clip was skipped before win_start_frame, advance cleanly past trans_in
-            skip_head = expected_in if (overlap_in == 0 and expected_in > 0) else 0
-            if skip_head > 0:
-                abs_frame_idx = pc["clip_start_frame"] + expected_in
+                overlap_in = len(prev_tail)
+                # If the preceding clip was skipped before win_start_frame, advance cleanly past trans_in
+                skip_head = expected_in if (overlap_in == 0 and expected_in > 0) else 0
+                if skip_head > 0:
+                    abs_frame_idx = pc["clip_start_frame"] + expected_in
 
-            head_buf = []
-            rolling_tail = []
-            local_i = 0
+                head_buf = []
+                rolling_tail = []
+                local_i = 0
 
-            for frame in frame_iter:
-                if local_i < skip_head:
+                for frame in frame_iter:
+                    if local_i < skip_head:
+                        local_i += 1
+                        continue
                     local_i += 1
-                    continue
-                local_i += 1
 
-                if len(head_buf) < overlap_in:
-                    head_buf.append(frame)
-                    if len(head_buf) == overlap_in:
-                        t_start_sec = round(abs_frame_idx / float(target_fps), 3)
-                        blended = render_transition_frames(prev_tail, head_buf, trans_type=prev_trans_type)
-                        for bf in blended:
-                            _write_frame(bf)
-                        transition_log.append({
-                            "from_clip": idx - 1,
-                            "to_clip": idx,
-                            "type": prev_trans_type,
-                            "start_sec": t_start_sec,
-                            "duration_sec": round(len(blended) / float(target_fps), 3),
-                            "frames": len(blended),
-                        })
-                    continue
+                    if len(head_buf) < overlap_in:
+                        head_buf.append(frame)
+                        if len(head_buf) == overlap_in:
+                            t_start_sec = round(abs_frame_idx / float(target_fps), 3)
+                            blended = render_transition_frames(prev_tail, head_buf, trans_type=prev_trans_type)
+                            for bf in blended:
+                                _write_frame(bf)
+                            transition_log.append({
+                                "from_clip": idx - 1,
+                                "to_clip": idx,
+                                "type": prev_trans_type,
+                                "start_sec": t_start_sec,
+                                "duration_sec": round(len(blended) / float(target_fps), 3),
+                                "frames": len(blended),
+                            })
+                        continue
 
-                if overlap_out > 0:
-                    rolling_tail.append(frame)
-                    if len(rolling_tail) > overlap_out:
-                        _write_frame(rolling_tail.pop(0))
-                else:
-                    _write_frame(frame)
+                    if overlap_out > 0:
+                        rolling_tail.append(frame)
+                        if len(rolling_tail) > overlap_out:
+                            _write_frame(rolling_tail.pop(0))
+                    else:
+                        _write_frame(frame)
 
-            if len(head_buf) < overlap_in and len(head_buf) > 0:
-                t_start_sec = round(abs_frame_idx / float(target_fps), 3)
-                blended = render_transition_frames(prev_tail[:len(head_buf)], head_buf, trans_type=prev_trans_type)
-                for bf in blended:
-                    _write_frame(bf)
-                transition_log.append({
-                    "from_clip": idx - 1,
-                    "to_clip": idx,
-                    "type": prev_trans_type,
-                    "start_sec": t_start_sec,
-                    "duration_sec": round(len(blended) / float(target_fps), 3),
-                    "frames": len(blended),
-                })
+                if len(head_buf) < overlap_in and len(head_buf) > 0:
+                    t_start_sec = round(abs_frame_idx / float(target_fps), 3)
+                    blended = render_transition_frames(prev_tail[:len(head_buf)], head_buf, trans_type=prev_trans_type)
+                    for bf in blended:
+                        _write_frame(bf)
+                    transition_log.append({
+                        "from_clip": idx - 1,
+                        "to_clip": idx,
+                        "type": prev_trans_type,
+                        "start_sec": t_start_sec,
+                        "duration_sec": round(len(blended) / float(target_fps), 3),
+                        "frames": len(blended),
+                    })
 
-            prev_tail = rolling_tail
-            prev_trans_type = trans_out_type
-            if is_slice and abs_frame_idx >= win_end_frame and len(prev_tail) == 0:
-                break
+                prev_tail = rolling_tail
+                prev_trans_type = trans_out_type
+                if is_slice and abs_frame_idx >= win_end_frame and len(prev_tail) == 0:
+                    break
 
-        for f in prev_tail:
-            _write_frame(f)
-        pipe.close()
+            for f in prev_tail:
+                _write_frame(f)
+        finally:
+            below_sub_broll.close_all()
+            above_sub_broll.close_all()
+            pipe.close()
 
         total_dur = round(pipe.frame_count / float(target_fps), 3)
         slice_start_sec = round((win_start_frame or 0) / float(target_fps), 3)
@@ -3108,6 +3150,21 @@ def build_parser():
     p_ep.add_argument("--ken-burns", default=None, help="'in', 'out', or float e.g. 0.06")
     p_ep.add_argument("--z-order", default=None, choices=["below_subtitles", "above_subtitles"])
     p_ep.set_defaults(func=cmd_edit)
+
+    p_ebr = ed_sub.add_parser("add-broll", help="Add a moving video B-roll overlay to b_roll[] (keeps A-roll dialogue uninterrupted)")
+    p_ebr.add_argument("--timeline", "-t", required=True)
+    p_ebr.add_argument("--path", "-p", required=True, help="B-roll video file path (.mp4/.mov)")
+    p_ebr.add_argument("--start", type=float, required=True, help="Start time on timeline (sec)")
+    p_ebr.add_argument("--end", type=float, required=True, help="End time on timeline (sec)")
+    p_ebr.add_argument("--source-start", type=float, default=0.0, help="Trim in-point inside B-roll clip (sec)")
+    p_ebr.add_argument("--speed", type=float, default=1.0, help="Playback speed (default 1.0)")
+    p_ebr.add_argument("--layout", default="fullscreen", choices=list(BROLL_LAYOUTS))
+    p_ebr.add_argument("--fit-mode", default="smart_crop", choices=["smart_crop", "contain"])
+    p_ebr.add_argument("--fade-in", type=float, default=0.20)
+    p_ebr.add_argument("--fade-out", type=float, default=0.20)
+    p_ebr.add_argument("--volume", type=float, default=0.0, help="B-roll ambient volume (default 0.0 muted)")
+    p_ebr.add_argument("--z-order", default="below_subtitles", choices=["below_subtitles", "above_subtitles"])
+    p_ebr.set_defaults(func=cmd_edit)
 
     p_eb = ed_sub.add_parser("add-bw-fade", help="Add a timed B&W color fade or intro/outro B&W fade")
     p_eb.add_argument("--timeline", "-t", required=True)

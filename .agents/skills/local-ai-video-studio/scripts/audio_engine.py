@@ -365,6 +365,63 @@ def synthesize_mechanical_keyboard_sfx(duration_sec, sr=SAMPLE_RATE, chars=None,
     return out_l, out_r
 
 
+def apply_jl_cuts_to_audio_segments(clip_audio_segments):
+    """Applies per-clip J-cut (`j_cut_sec`: audio leads visual cut) and L-cut (`l_cut_sec`:
+    audio trails visual cut) offsets to primary clip audio segments without modifying the caller's list."""
+    if not clip_audio_segments:
+        return []
+    out = [dict(s) for s in clip_audio_segments]
+    # Primary clip indices (exclude broll / composite layers)
+    primary_indices = [i for i, s in enumerate(out) if not s.get("is_broll") and isinstance(s.get("clip_index"), int)]
+
+    for pos, idx in enumerate(primary_indices):
+        seg = out[idx]
+        speed = max(float(seg.get("speed_factor", 1.0) or 1.0), 0.1)
+        src_start = max(0.0, float(seg.get("source_start_sec", 0.0) or 0.0))
+        tl_start = max(0.0, float(seg.get("timeline_start_sec", 0.0) or 0.0))
+        tl_dur = max(0.0, float(seg.get("timeline_dur_sec", 0.0) or 0.0))
+        src_dur = seg.get("source_duration_sec", None)
+        src_total = seg.get("source_total_duration_sec", None)
+
+        # J-cut: audio starts earlier than visual cut (pre-laps over previous clip)
+        j_req = max(0.0, float(seg.get("j_cut_sec", 0.0) or 0.0))
+        if j_req > 0.01 and pos > 0:
+            max_j_by_src = src_start / speed
+            actual_j = min(j_req, tl_start, max_j_by_src)
+            if actual_j > 0.01:
+                seg["source_start_sec"] = round(max(0.0, src_start - actual_j * speed), 4)
+                if src_dur is not None:
+                    seg["source_duration_sec"] = round(float(src_dur) + actual_j * speed, 4)
+                    src_dur = seg["source_duration_sec"]
+                seg["timeline_start_sec"] = round(max(0.0, tl_start - actual_j), 4)
+                seg["timeline_dur_sec"] = round(tl_dur + actual_j, 4)
+                seg["fade_in_sec"] = max(float(seg.get("fade_in_sec", 0.0) or 0.0), min(actual_j, 0.18))
+                seg["applied_j_cut_sec"] = round(actual_j, 3)
+                tl_start = seg["timeline_start_sec"]
+                tl_dur = seg["timeline_dur_sec"]
+                src_start = seg["source_start_sec"]
+                prev_seg = out[primary_indices[pos - 1]]
+                prev_seg["fade_out_sec"] = max(float(prev_seg.get("fade_out_sec", 0.0) or 0.0), min(actual_j, 0.35))
+
+        # L-cut: audio trails past visual cut (continues under next clip)
+        l_req = max(0.0, float(seg.get("l_cut_sec", 0.0) or 0.0))
+        if l_req > 0.01 and pos < len(primary_indices) - 1:
+            actual_l = l_req
+            if src_total is not None and src_dur is not None:
+                avail_src = max(0.0, float(src_total) - (src_start + float(src_dur)))
+                actual_l = min(actual_l, avail_src / speed)
+            if actual_l > 0.01:
+                if src_dur is not None:
+                    seg["source_duration_sec"] = round(float(src_dur) + actual_l * speed, 4)
+                seg["timeline_dur_sec"] = round(tl_dur + actual_l, 4)
+                seg["fade_out_sec"] = max(float(seg.get("fade_out_sec", 0.0) or 0.0), min(actual_l, 0.25))
+                seg["applied_l_cut_sec"] = round(actual_l, 3)
+                next_seg = out[primary_indices[pos + 1]]
+                next_seg["fade_in_sec"] = max(float(next_seg.get("fade_in_sec", 0.0) or 0.0), min(actual_l, 0.25))
+
+    return out
+
+
 def build_timeline_master_audio(
     clip_audio_segments,
     transition_log,
@@ -377,7 +434,7 @@ def build_timeline_master_audio(
     sfx_events=None,
 ):
     """Builds a frame-accurate master stereo WAV combining:
-    1. Native audio from all video clips in the timeline (with raised-cosine crossfades across transitions),
+    1. Native audio from all video clips in the timeline (with J/L-cuts & raised-cosine crossfades),
     2. Synthesized studio transition SFX hits, and
     3. Optional external background music (with smooth auto-ducking under video clip dialogue).
     Returns True if any audio was written, False if completely silent."""
@@ -386,8 +443,9 @@ def build_timeline_master_audio(
     voice_r = np.zeros(total_samples, dtype=np.float32)
     has_clip_audio = False
 
-    # 1. Mix native video clip audio with smooth transition crossfades
-    for seg in (clip_audio_segments or []):
+    # 1. Mix native video clip audio with J/L-cuts and smooth transition crossfades
+    resolved_segments = apply_jl_cuts_to_audio_segments(clip_audio_segments)
+    for seg in resolved_segments:
         if seg.get("mute", False):
             continue
         vol = float(seg.get("volume", 1.0))
