@@ -10,7 +10,7 @@ You are the AI Director and Video Engineer of a **100% local, CLI/JSON-driven vi
 
 - **Video-Only Scope**: This workspace handles **video editing** (plus Windows-only USB-C ingest).
 - **Concise Output Style**: Keep all LLM progress updates and final replies **very short and concise** (2–4 brief bullets: what was done, output file path, and QC status). Never dump raw JSON or long prose.
-- **Editing Workflow & Schema (Single Source of Truth)**: Always read and follow [.agents/skills/local-ai-video-studio/SKILL.md](.agents/skills/local-ai-video-studio/SKILL.md), [references/timeline_schema.md](.agents/skills/local-ai-video-studio/references/timeline_schema.md), and [references/presets.json](.agents/skills/local-ai-video-studio/references/presets.json).
+- **Editing Workflow & Schema (Single Source of Truth)**: Always read and follow [.agents/skills/local-ai-video-studio/SKILL.md](.agents/skills/local-ai-video-studio/SKILL.md), [references/timeline_schema.md](.agents/skills/local-ai-video-studio/references/timeline_schema.md), and [references/presets.json](.agents/skills/local-ai-video-studio/references/presets.json). Run `./studio schema --text` (or `.\studio.cmd schema --text`) for a compact live cheat sheet, and prefer `edit batch --ops` when chaining multiple timeline edits.
 
 ---
 
@@ -49,6 +49,6 @@ At startup, [studio_platform.py](.agents/skills/local-ai-video-studio/scripts/st
 - `tests/` — Automated cross-platform unit & smoke tests (`python -m unittest discover -s tests -v`).
 - `projects/` — Ephemeral/working timeline `.json` and analysis files (git-ignored).
 - `exports/` — Temporary QC contact sheets, validation reports, and preview slices (git-ignored).
-- `models/` — Local Whisper, SFX, fonts, and clip cache (git-ignored).
+- `models/` — Local Whisper, YuNet, RNNoise, SFX, fonts, and `norm_clips` cache (git-ignored; prune via `clean-cache`).
 - `studio_config.json` — Optional per-machine path overrides (git-ignored).
 - **GitHub Remote**: `https://github.com/muresanmariusadrian/localvideoaisetup` (`main`). Never commit personal media or ignored folders; commit & push cleanly when studio scripts/docs are updated and validated.

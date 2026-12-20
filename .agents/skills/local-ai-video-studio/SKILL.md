@@ -24,7 +24,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    ./studio analyze --input "<path_to_clip_or_folder>" --visual --output "projects/c0023_analysis.json"
    ./studio draft --analysis "projects/c0023_analysis.json" --preset alexandra_reel --output "projects/c0023_draft.json"
    ```
-   - `analyze` runs `inspect` + FFmpeg `silencedetect` + Romanian Whisper auto-chunked to **1-line, max 4-word cues** in one command (use `--no-transcribe` for silent B-roll). Add `--visual` for a low-RAM keyframe contact sheet + `recommended_focus_xy` + `best_cover_timestamps` + exposure/motion hints; pass a **folder** path to index an entire shoot into one visual sheet + compact clip table.
+   - `analyze` runs `inspect` + FFmpeg `silencedetect` + Romanian Whisper auto-chunked to **1-line, max 4-word cues** in one command (use `--no-transcribe` for silent B-roll). Add `--visual` for a low-RAM keyframe contact sheet + `recommended_focus_xy` + `best_cover_timestamps` + exposure/motion hints; pass a **folder** path (`--no-transcribe --visual`) to index an entire shoot into one visual sheet + compact clip table with `tone`/`brightness`/`motion` tags.
    - `draft` runs 100% locally in <2ms to auto-cut dead air/pauses, alternate lossless 4K `crop_scale` (`1.0 → 1.16 → 1.28`), flag/drop retakes (`--drop-retakes`) and blooper chatter (`--drop-bloopers`), and ripple-remap all subtitle timestamps into a ready-to-render `projects/<name>.json`.
 
 2. **Write Minimal Preset-Based Timeline JSON** → `projects/<name>.json` (see [references/timeline_schema.md](references/timeline_schema.md)):
@@ -48,7 +48,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    - One-shot optical stabilization (Cinema L1 Optimal-Path, zero black borders — best on **50fps/60fps** handheld clips; keep 25fps for tripod/static shots): `./studio stabilize --input "<clip.mp4>" --mode cinema --crop-scale 1.10` (or add `"stabilize": "cinema"` in timeline JSON).
    - One-shot optical-flow cinema motion blur (restores 180° natural motion on high-shutter daylight footage like 50fps @ 1/500s): `./studio motion-blur --input "<clip.mp4>" --mode cinema --compare` (or add `"motion_blur": "cinema"` in timeline JSON).
    - Multi-clone / tripod video masking (`clips[].layers[]`): stack 2–3 tripod takes with feathered masks (`"center_third"`, `"right_third"`, `vertical_strip`, `polygon`, `auto_align: true`, `match_exposure: true`) and inspect seams in 1 second via `./studio mask-preview --timeline "projects/<name>.json"`.
-   - Confirm `validation.passed == true` and no unexpected `black_frames_count` (`0` on hard cuts; a few frames are expected during `dip_to_black` or fade-in/out), then inspect `exports/<name>_validation_contact_sheet.jpg` with `read_file` before replying.
+   - Confirm `validation.passed == true`, `audio_clipped == false` (verify `integrated_lufs` / `true_peak_dbtp` when audio is present), and no unexpected `black_frames_count` (`0` on hard cuts; a few frames are expected during `dip_to_black` or fade-in/out), then inspect `exports/<name>_validation_contact_sheet.jpg` with `read_file` before replying.
 
 ## Studio Style Rules
 - **Concise LLM Output**: Keep progress updates and final replies very short (2–4 brief bullets: action taken, export path, QC result). Never dump raw JSON or verbose logs.
