@@ -1,73 +1,72 @@
 # Local AI Video Studio
 
-A **100% local, CLI/JSON-driven AI video editing studio** that turns raw **Sony a6700** (`4K 25p/50p 4:2:2 10-bit S-Cinetone`) and **iPhone 17** (`.MOV` / `.MP4`, SDR/HDR) videos into **Instagram 9:16 Reels** and **4K masters**—without a manual GUI editor.
+A **100% local, CLI/JSON-driven AI video editing studio** that turns raw **Sony a6700** (`4K 25p/50p 4:2:2 10-bit S-Cinetone`) and **iPhone 17** (`.MOV` / `.MP4`, SDR/HDR) footage into **Instagram 9:16 Reels** and **4K masters**—with zero cloud uploads and no manual GUI timeline editing.
 
 ---
 
-## What It Does
-- **Multi-clip cutting & assembly** from compact JSON timelines (`projects/<name>.json`).
-- **Lossless 4K focal-length crops** (`1.0×` → `1.40×` Lanczos) & auto face-focus reframing to avoid jump cuts.
-- **Curated cinema transitions** (`dip_to_black`, `crossfade`, `luma_fade`, `focus_rack`, `zoom_in`, `whip_pan`).
-- **Lightroom-style tone/color sliders** (`temperature`, `tint`, `highlights`, `shadows`, `clarity`, chroma-only `denoise`, luma-only `sharpen`, HDR tone-mapping for iPhone clips).
-- **On-screen typewriter questions** (`questions[]`) with automatic voice mute + real Cherry MX Blue keyboard SFX.
-- **Local Romanian speech-to-text** (`faster-whisper` `large-v3-turbo`) auto-chunked into 1-line, 3–4 word subtitles (`ă â î ș ț`) + `-14 LUFS` audio normalization.
-- **Branded Reels cover generator** (`tools/generate_alexandra_cover.py`).
+## Why We Have It
+
+Traditional GUI video editors require tedious manual cutting, subtitling, reframing, and color tweaking on every clip. This studio offloads the entire edit to a fast local Python + OpenCV + FFmpeg pipeline controlled by compact JSON timelines and atomic CLI commands—so either a human or any multimodal AI agent (Gemini, Claude, Codex, Cursor) can direct a full Reel in seconds.
 
 ---
 
-## Supported Machines (Startup OS Flag)
+## Features
 
-On startup, [studio_platform.py](.agents/skills/local-ai-video-studio/scripts/studio_platform.py) detects `IS_WINDOWS` / `IS_MACOS` and configures paths, fonts, FFmpeg, and preview encoding automatically:
-
-| Machine | OS | Hardware | Preview Encoder | Default Media Root |
-|---|---|---|---|---|
-| **Lenovo IdeaPad** | Windows | Ryzen AI 7 350, Radeon 860M, 32 GB RAM, 1 TB SSD | `h264_amf` | `D:\SonyCamera` |
-| **MacBook Air** | macOS | Apple M5, 16 GB Unified RAM, 512 GB SSD | `h264_videotoolbox` | `~/SonyCamera` *(or external SSD via `studio_config.json`)* |
-
-Final exports always use **`libx264`** (`master_max`: CRF 15 `slow`, AAC 320k; `instagram_max`: CRF 17 `medium`, AAC 192k).
-
----
-
-## Dependencies & Setup
-
-Core dependencies ([requirements.txt](requirements.txt)): **Python 3.11–3.14**, **FFmpeg**, `numpy`, `opencv-python`, `pillow`, `scipy`, `imageio-ffmpeg`, `faster-whisper`.
-
-### Windows (Lenovo IdeaPad)
-Already configured with Python 3.14 and `D:\SonyCamera\`:
-```powershell
-.\studio.cmd doctor
-```
-
-### macOS (MacBook Air M5 — Checkout & Setup)
-1. **Install Homebrew** (if not installed):
-   ```bash
-   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-   ```
-2. **Clone & run one-shot setup** (installs ARM64 `ffmpeg`, Python 3.12+, `.venv`, Python packages, creates `studio_config.json`, runs `./studio doctor` and unit tests):
-   ```bash
-   git clone https://github.com/muresanmariusadrian/localvideoaisetup.git ~/VideoAIEditingLocal
-   cd ~/VideoAIEditingLocal
-   ./tools/setup_mac.sh
-   ```
-3. **Copy optional brand assets from Windows** (git-ignored):
-   - `models/sfx/mechanical_keyboard_real.wav` → `~/VideoAIEditingLocal/models/sfx/`
-   - `segoeui.ttf` & `segoeuib.ttf` → `~/Library/Fonts/` *(for exact Alexandra Reel typography; macOS falls back to SF Pro/Arial otherwise)*
-4. **512 GB SSD tip**: Put raw Sony/iPhone footage in `~/SonyCamera/` or point `"media_root"` in `studio_config.json` to an external USB-C SSD (e.g. `/Volumes/SonySSD/SonyCamera`).
+- **One-Shot Analysis & Visual B-Roll Picker**: `analyze` inspects media, detects silence, transcribes Romanian/English speech (`faster-whisper` `large-v3-turbo`), and indexes entire shoot folders into a single contact sheet with `tone` (`warm/neutral/cool`), `brightness` (`dark/balanced/bright`), and `motion` (`static/moving`) tags.
+- **Instant Auto-Draft Rough Cuts**: `draft` cuts dead air, alternates lossless 4K focal crops (`1.0× → 1.28×`) to prevent jump cuts, flags/drops false-start retakes (`--drop-retakes`) and Romanian/English blooper chatter (`--drop-bloopers`), and ripple-remaps all subtitles in `<2 ms`.
+- **Transcript-Native & Single-Process Batch Editing**: Edit by quoting spoken words (`cut-phrase`, `zoom-phrase`, `broll-phrase`, `hook-phrase`) or chain multiple edits atomically in one process with `edit batch --ops <json|file|->`.
+- **Dynamic Reframing, Stabilization & Motion Blur**: YuNet face-tracking `auto_reframe` (16:9 → 9:16), Cinema L1 optimal-path optical stabilization, and optical-flow 180° cinema motion blur.
+- **B-Roll, Picture Overlays, J/L-Cuts & Masking**: Moving video `b_roll[]` over uninterrupted dialogue, smooth `j_cut_sec`/`l_cut_sec` audio overlaps, animated `pictures[]` cards, and feathered multi-clone tripod video masking (`clips[].layers[]`).
+- **Cinema Color Grade & Curated Transitions**: Lightroom-style tone/color sliders, 3D `.cube` LUTs, bloom/halation/grain, timed B&W fades, HDR tone-mapping, and pro transitions (`dip_to_black`, `crossfade`, `luma_fade`, `focus_rack`, `zoom_in`, `bw_fade`, `whip_pan`).
+- **Studio Voice, Typewriter Questions & Subtitles**: RNNoise neural voice isolation (`ai_studio` / `voice_isolation`), on-screen typewriter `questions[]` with automatic voice mute + Cherry MX Blue keyboard SFX, 1-line Romanian subtitles (`ă â î ș ț`), and branded Instagram cover generation.
+- **Fast Pre-Flight & Automated Audio/Video QC**: `<50 ms` `check` linter, ~2 s WYSIWYG `storyboard` proxy sheets, hardware-accelerated `--preview` renders, and post-render validation checking black frames, exposure jumps, integrated loudness (`LUFS`), and true-peak clipping (`dBTP`).
 
 ---
 
-## How an LLM Should Use This Repo
+## Requirements & Dependencies
 
-Works with **any multimodal tool-calling LLM** (Gemini Neon / Hydrogen 4, Claude Opus 5.5 / Sonnet 5.5, Cursor, Codex). All agents read [AGENTS.md](AGENTS.md) (via [CLAUDE.md](CLAUDE.md) / [GEMINI.md](GEMINI.md)) and [SKILL.md](.agents/skills/local-ai-video-studio/SKILL.md).
+### Supported Platforms (Auto-Detected via `studio_platform.py`)
 
-**3-Step Workflow** (`./studio` on macOS | `.\studio.cmd` on Windows):
-1. **Analyze** raw Sony/iPhone clip (metadata + silence gaps + Romanian Whisper cues):
+| OS / Machine | Hardware | Preview Encoder | Default Media Root |
+|---|---|---|---|
+| **Windows** (Lenovo IdeaPad) | Ryzen AI 7 350, Radeon 860M, 32 GB RAM | `h264_amf` | `D:\SonyCamera` |
+| **macOS** (MacBook Air) | Apple M5, 16 GB Unified RAM | `h264_videotoolbox` | `~/SonyCamera` *(or SSD via `studio_config.json`)* |
+
+Final masters always encode with **`libx264`** (`master_max`: CRF 15 `slow`, AAC 320k; `instagram_max`: CRF 17 `medium`, AAC 192k).
+
+### Software Dependencies
+- **Python 3.11–3.14** and **FFmpeg** (with `libx264` & `ebur128`).
+- Python packages ([requirements.txt](requirements.txt)): `numpy`, `opencv-python`, `pillow`, `scipy`, `imageio-ffmpeg`, `faster-whisper`, `onnxruntime`, `rembg`.
+
+### Quick Setup
+- **Windows**: Run `.\studio.cmd doctor` to verify Python, FFmpeg, hardware preview encoder, and models.
+- **macOS**: Clone and run `./tools/setup_mac.sh` (installs Homebrew ARM64 `ffmpeg`, `.venv`, packages, creates `studio_config.json`, and runs `./studio doctor` + tests). Optional brand assets (`models/sfx/mechanical_keyboard_real.wav`, `segoeui.ttf`) can be copied into `models/sfx/` and `~/Library/Fonts/`.
+
+---
+
+## How to Use It
+
+Use `.\studio.cmd` on Windows or `./studio` on macOS. Run `./studio schema --text` anytime for a compact cheat sheet.
+
+1. **Analyze** a raw clip (or a whole shoot folder with `--no-transcribe --visual` for B-roll picking):
    ```bash
-   ./studio analyze --input "<clip.mp4|mov>" --output projects/<name>_analysis.json
+   ./studio analyze -i "<clip_or_folder>" --visual -o projects/reel_analysis.json
    ```
-2. **Write preset JSON** (`projects/<name>.json`) using [timeline_schema.md](.agents/skills/local-ai-video-studio/references/timeline_schema.md) (`preset: "alexandra_reel"`, `"sony_cinema_reel"`, or `"sony_4k_master"`).
-3. **Render & QC**:
+2. **Auto-Draft** a clean rough cut (auto-cuts silences, retakes, and blooper chatter):
    ```bash
-   ./studio render --timeline projects/<name>.json
+   ./studio draft -a projects/reel_analysis.json -p alexandra_reel --drop-retakes --drop-bloopers -o projects/reel.json
    ```
-   Confirm `validation.passed == true`, inspect `exports/<name>_validation_contact_sheet.jpg`, and reply concisely with the output path and key edits. Use `--preview` or `--around <sec>` for fast iterations.
+3. **Refine & Pre-Flight** with single-process batch edits, linter, and 2-second storyboard:
+   ```bash
+   ./studio edit batch -t projects/reel.json --ops '[{"action":"audio","voice":"ai_studio"},{"action":"reframe","mode":"track_face"}]'
+   ./studio check -t projects/reel.json --strict
+   ./studio storyboard -t projects/reel.json
+   ```
+4. **Render & Verify QC** (add `--preview` or `--around <sec>` for fast iterations):
+   ```bash
+   ./studio render -t projects/reel.json
+   ```
+   Exports land in `<MediaRoot>/EditateVideo/<name>.mp4`. Confirm `validation.passed == true`, `audio_clipped == false`, and inspect `exports/<name>_validation_contact_sheet.jpg`.
+
+### Using with AI Agents
+Point any tool-calling LLM at this repo—agents automatically load [AGENTS.md](AGENTS.md) and [SKILL.md](.agents/skills/local-ai-video-studio/SKILL.md) (with [timeline_schema.md](.agents/skills/local-ai-video-studio/references/timeline_schema.md)) to run the workflow end to end.
