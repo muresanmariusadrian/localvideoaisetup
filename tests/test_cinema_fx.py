@@ -149,6 +149,45 @@ class TestCinemaFXAndVoice(unittest.TestCase):
         self.assertGreater(ca.get("vignette", 0), 0)
         self.assertGreater(ca.get("film_grain", 0), 0)
 
+    def test_presets_json_alexandra_golden_slate_optical_standard(self):
+        presets_path = os.path.join(REFS_DIR, "presets.json")
+        with open(presets_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertIn("alexandra_golden_slate", data)
+        ca = data["alexandra_golden_slate"].get("color_adjust", {})
+        self.assertNotIn("subject_relight", ca)
+        self.assertNotIn("lut_path", ca)
+        self.assertEqual(ca.get("shadow_tint"), "cool_slate")
+        self.assertGreater(ca.get("vignette", 0), 0)
+        self.assertEqual(data["alexandra_golden_slate"].get("voice_enhance"), "dji_studio")
+
+    def test_cube_lut_cache_invalidates_on_mtime_change(self):
+        src = _make_portrait_frame()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lut_path = os.path.join(tmpdir, "dynamic.cube")
+            _write_test_cube(lut_path, size=9, red_boost=1.0, blue_boost=1.0)
+            out_a = apply_color_adjust(src, {"lut_path": lut_path, "lut_strength": 100})
+            _write_test_cube(lut_path, size=9, red_boost=1.35, blue_boost=0.70)
+            # Ensure mtime strictly advances even on coarse filesystem timestamps
+            st = os.stat(lut_path)
+            os.utime(lut_path, (st.st_atime + 2.0, st.st_mtime + 2.0))
+            out_b = apply_color_adjust(src, {"lut_path": lut_path, "lut_strength": 100})
+            self.assertGreater(float(out_b[120:160, 70:110, 2].mean()), float(out_a[120:160, 70:110, 2].mean()) + 10.0)
+
+    def test_light_leak_transition_renders_warm_midpoint(self):
+        from transitions_and_fx import render_transition_frames
+        a = [np.full((128, 72, 3), 40, dtype=np.uint8) for _ in range(5)]
+        b = [np.full((128, 72, 3), 40, dtype=np.uint8) for _ in range(5)]
+        out = render_transition_frames(a, b, trans_type="light_leak")
+        self.assertEqual(len(out), 5)
+        for f in out:
+            self.assertEqual(f.shape, (128, 72, 3))
+            self.assertEqual(f.dtype, np.uint8)
+        mid = out[2].astype(np.float32)
+        self.assertGreater(float(mid.mean()), 45.0)
+        # Warm amber/gold: red channel exceeds blue channel
+        self.assertGreater(float(mid[:, :, 2].mean()), float(mid[:, :, 0].mean()))
+
 
 if __name__ == "__main__":
     unittest.main()

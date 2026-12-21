@@ -5,7 +5,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp
 ## Top-Level Fields
 | Field | Type | Default | Notes |
 |---|---|---|---|
-| `preset` | string | *(none)* | Named studio preset from `references/presets.json`: `"alexandra_reel"`, `"alexandra_cinema_window"`, `"sony_cinema_reel"`, `"sony_4k_master"`. Merges defaults (including `color_adjust`) with any overrides below. |
+| `preset` | string | *(none)* | Named studio preset from `references/presets.json`: `"alexandra_golden_slate"` *(default clean optical cinema look, zero flicker)*, `"alexandra_reel"`, `"alexandra_cinema_window"`, `"sony_cinema_reel"`, `"sony_4k_master"`. Merges defaults (including `color_adjust`) with any overrides below. |
 | `resolution` | string | `"9:16"` | `"9:16"` (1080×1920), `"9:16_4k"`, `"4:5"`, `"1:1"`, `"16:9"`, `"4k"`, `"source"` |
 | `fps` | int/str | `25` | `25` (Sony PAL), `50`, `60`, `"source"` |
 | `export_quality` | string | `"master_max"` | `"master_max"` (x264 CRF 15, `slow`, max 80M, Level 5.1, AAC 320k) or `"instagram_max"` (x264 CRF 17, `medium`, max 18M, Level 4.1, AAC 192k) |
@@ -52,7 +52,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp
 | `auto_reframe` | bool/str/obj | *(inherits global)* | Per-clip dynamic YuNet + L1 face-tracking reframe (`"track_face"`, `"gentle"`, `"dynamic"`) |
 | `fit_mode` | string | `"smart_crop"` | `"smart_crop"`, `"blur_pad"`, `"contain"` |
 | `focus_xy` | `[x,y]`/`"auto"` | `"auto"` | Normalized focal center |
-| `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"bw_fade"` (`0.65s` color→B&W dissolve→color), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
+| `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"light_leak"` (`0.50–0.65s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"bw_fade"` (`0.65s` color→B&W dissolve→color), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
 | `color_adjust` | object | *(inherits global)* | Optional per-clip tone override |
 | `bw_fade` | str/obj | *(none)* | Optional per-clip B&W color fade: `"to_bw"`, `"from_bw"`, `"in_out"`, `"full"`, or `{"mode":"color_to_bw"\|"bw_to_color"\|"to_bw_and_back","fade_in_sec":0.6,"fade_out_sec":0.6,"bw_style":"cinema","intensity":1.0}` |
 | `stabilize` | bool/str/obj | *(inherits global)* | Optional per-clip Cinema L1 optical stabilization (`"cinema"`, `"gentle"`, `"strong"`, `"tripod"`, or `{"mode":"cinema","crop_scale":1.10}`) |

@@ -9,7 +9,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
 
 ## Fixed Paths & Defaults (No Discovery Needed)
 - **Unified CLI Wrapper**: `.\studio.cmd` (Windows) or `./studio` (macOS) — automatically invokes the right Python + `scripts/video_studio_cli.py`. Run `./studio schema --text` for a ~250-token cheat sheet of all commands, presets, transitions, and layouts.
-- **Presets**: `.agents/skills/local-ai-video-studio/references/presets.json` (`alexandra_reel`, `alexandra_cinema_window`, `sony_cinema_reel`, `sony_4k_master`)
+- **Presets**: `.agents/skills/local-ai-video-studio/references/presets.json` (`alexandra_golden_slate` *[default natural optical cinema look — zero AI matting, zero flicker]*, `alexandra_reel`, `alexandra_cinema_window`, `sony_cinema_reel`, `sony_4k_master`)
 - **Camera Inputs**: `D:\SonyCamera\{DD_MM_YYYY}\Video\` (Windows) or `~/SonyCamera/{DD_MM_YYYY}/Video/` (macOS, or `studio_config.json`)
 - **Final Export Folder (DEFAULT)**: `<MediaRoot>/EditateVideo/<name>.mp4`
 - **Project JSONs**: `projects/<name>.json`
@@ -52,7 +52,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
 
 ## Studio Style Rules
 - **Concise LLM Output**: Keep progress updates and final replies very short (2–4 brief bullets: action taken, export path, QC result). Never dump raw JSON or verbose logs.
-- **Curated Pro Cinema Transitions Only**: Default to **Hard Cuts** (omit `transition_to_next`, ~85% of cuts) between varied 4K focal lengths. Allowed transitions: `dip_to_black` (`0.32–0.65s`), `crossfade` (`0.50–0.80s`), `luma_fade`, `focus_rack` (`0.36–0.55s`), `zoom_in` (`0.40–0.55s`), `bw_fade` (`0.60–0.80s`), `whip_pan_right`/`whip_pan_left` (`0.30s` for fast B-roll only). Never use synthetic transition SFX (`enable_transition_sfx: false`).
+- **Curated Pro Cinema Transitions Only**: Default to **Hard Cuts** (omit `transition_to_next`, ~85% of cuts) between varied 4K focal lengths. Allowed transitions: `dip_to_black` (`0.32–0.65s`), `crossfade` (`0.50–0.80s`), `luma_fade`, `light_leak`, `focus_rack` (`0.36–0.55s`), `zoom_in` (`0.40–0.55s`), `bw_fade` (`0.60–0.80s`), `whip_pan_right`/`whip_pan_left` (`0.30s` for fast B-roll only). Never use synthetic transition SFX (`enable_transition_sfx: false`).
 - **Audio & Subtitles Policy**:
   - Never synthesize procedural music or transition SFX.
   - When speech is present (DJI Mic 2): keep natural voice (`-14 LUFS`) and Romanian `clean_minimal` subtitles.

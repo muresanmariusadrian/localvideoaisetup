@@ -3174,6 +3174,30 @@ def cmd_reframe(args):
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def cmd_match_look(args):
+    from look_matcher import build_golden_look
+    fx, fy = 0.50, 0.44
+    if args.focus_xy:
+        parts = [float(p.strip()) for p in str(args.focus_xy).split(",")]
+        if len(parts) != 2:
+            raise ValueError(f"--focus-xy must be 'x,y' (got {args.focus_xy!r})")
+        fx, fy = parts[0], parts[1]
+    out_cube = args.output or os.path.join(MODELS_DIR, "luts", "golden_look.cube")
+    compare_jpg = args.compare_jpg or os.path.join(EXPORTS_DIR, os.path.splitext(os.path.basename(out_cube))[0] + "_compare.jpg")
+    res = build_golden_look(
+        source_path=args.source,
+        reference_path=args.reference,
+        output_cube_path=out_cube,
+        source_sec=args.source_sec,
+        ref_sec=args.ref_sec,
+        crop_scale=args.crop_scale,
+        focus_xy=(fx, fy),
+        compare_jpg_path=compare_jpg,
+        title=args.title or os.path.splitext(os.path.basename(out_cube))[0],
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="video_studio_cli",
@@ -3518,6 +3542,19 @@ def build_parser():
     p_rf.add_argument("--compare", action="store_true", help="Export side-by-side Static Center | Auto-Reframe comparison")
     p_rf.add_argument("--preview", action="store_true", help="Fast 50%% resolution preview")
     p_rf.set_defaults(func=cmd_reframe)
+
+    # match-look (optional reference photo/video -> 3D .cube LUT + relight comparison)
+    p_ml = sub.add_parser("match-look", help="Generate a 3D .cube LUT + opt-in subject_relight comparison from a reference photo/video (prefer optical 'alexandra_golden_slate' preset for zero flicker)")
+    p_ml.add_argument("--source", "-s", required=True, help="Raw camera video or frame (.MP4/.MOV/.jpg)")
+    p_ml.add_argument("--reference", "-r", required=True, help="Golden-standard graded reference photo or video")
+    p_ml.add_argument("--output", "-o", default=None, help="Output .cube LUT path (default models/luts/golden_look.cube)")
+    p_ml.add_argument("--source-sec", type=float, default=0.0, help="Timestamp in source video (sec)")
+    p_ml.add_argument("--ref-sec", type=float, default=0.0, help="Timestamp in reference video if video (sec)")
+    p_ml.add_argument("--crop-scale", type=float, default=1.24, help="Source crop scale to match reference framing (default 1.24)")
+    p_ml.add_argument("--focus-xy", default="0.50,0.44", help="Source focal center x,y (default 0.50,0.44)")
+    p_ml.add_argument("--compare-jpg", default=None, help="Output 3-panel RAW|MATCHED|REFERENCE comparison JPEG")
+    p_ml.add_argument("--title", default=None, help="LUT title")
+    p_ml.set_defaults(func=cmd_match_look)
 
     # clean-cache
     p_cc = sub.add_parser("clean-cache", help="Prune old or excess normalized video cache files in models/norm_clips")
