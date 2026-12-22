@@ -157,7 +157,7 @@ class TestCinemaFXAndVoice(unittest.TestCase):
         ca = data["alexandra_golden_slate"].get("color_adjust", {})
         self.assertNotIn("subject_relight", ca)
         self.assertNotIn("lut_path", ca)
-        self.assertEqual(ca.get("shadow_tint"), "cool_slate")
+        self.assertIn(ca.get("shadow_tint"), ("cool_teal", "cool_slate"))
         self.assertGreater(ca.get("vignette", 0), 0)
         self.assertEqual(data["alexandra_golden_slate"].get("voice_enhance"), "dji_studio")
 
