@@ -1,8 +1,5 @@
-import json
 import os
-import subprocess
 import sys
-import tempfile
 import time
 import tracemalloc
 import unittest
@@ -13,7 +10,6 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from ai_workflow import (
-    check_timeline,
     edit_broll_phrase,
     edit_cut_phrase,
     edit_hook_phrase,

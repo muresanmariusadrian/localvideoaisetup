@@ -91,7 +91,7 @@ def parse_motion_blur_config(raw_cfg):
             if s_val % 2 == 0:
                 s_val += 1
             cfg["samples"] = s_val
-        elif "samples" not in raw_cfg and quality in _QUALITY_PROFILES:
+        elif "quality" in raw_cfg and quality in _QUALITY_PROFILES:
             cfg["samples"] = _QUALITY_PROFILES[quality]["default_samples"]
         cfg["occlusion_guard"] = bool(raw_cfg.get("occlusion_guard", True))
         cfg["min_motion_px"] = float(np.clip(float(raw_cfg.get("min_motion_px", 0.45)), 0.0, 5.0))
@@ -107,8 +107,8 @@ def motion_blur_cache_tag(mb_cfg):
         return "nomb"
     occ = 1 if cfg.get("occlusion_guard", True) else 0
     return (
-        f"mbv1_a{int(round(cfg['shutter_angle']))}_s{int(cfg['samples'])}_"
-        f"{cfg['quality'][:3]}_o{occ}"
+        f"mbv2_a{int(round(cfg['shutter_angle']))}_s{int(cfg['samples'])}_"
+        f"{cfg['quality'][:3]}_o{occ}_m{int(round(cfg['min_motion_px']*10))}_{int(round(cfg['max_motion_px']))}"
     )
 
 
@@ -159,9 +159,12 @@ class OpticalFlowMotionBlur:
         self.base_x, self.base_y = np.meshgrid(xs, ys)
         self._map_x = np.empty((self.height, self.width), dtype=np.float32)
         self._map_y = np.empty((self.height, self.width), dtype=np.float32)
+        self._vx = np.empty((self.height, self.width), dtype=np.float32)
+        self._vy = np.empty((self.height, self.width), dtype=np.float32)
         self._acc_u16 = np.empty((self.height, self.width, 3), dtype=np.uint16)
         self._tmp_u16 = np.empty((self.height, self.width, 3), dtype=np.uint16)
         self._warped = np.empty((self.height, self.width, 3), dtype=np.uint8)
+        self._out_u8 = np.empty((self.height, self.width, 3), dtype=np.uint8)
 
     def _to_proxy_gray(self, frame_bgr):
         if self.pw != frame_bgr.shape[1] or self.ph != frame_bgr.shape[0]:
@@ -241,10 +244,11 @@ class OpticalFlowMotionBlur:
             vx_p[over] *= shrink
             vy_p[over] *= shrink
 
-        # Upsample flow to full frame resolution
+        # Upsample flow to full frame resolution (reusing preallocated buffers)
         if self.pw != self.width or self.ph != self.height:
-            vx = cv2.resize(vx_p, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
-            vy = cv2.resize(vy_p, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+            cv2.resize(vx_p, (self.width, self.height), dst=self._vx, interpolation=cv2.INTER_LINEAR)
+            cv2.resize(vy_p, (self.width, self.height), dst=self._vy, interpolation=cv2.INTER_LINEAR)
+            vx, vy = self._vx, self._vy
         else:
             vx, vy = vx_p, vy_p
 
@@ -271,7 +275,8 @@ class OpticalFlowMotionBlur:
             self._acc_u16 += self._tmp_u16
 
         self._acc_u16 >>= 8
-        return self._acc_u16.astype(np.uint8)
+        np.copyto(self._out_u8, self._acc_u16, casting="unsafe")
+        return self._out_u8
 
 
 def apply_motion_blur_to_video(
@@ -292,13 +297,11 @@ def apply_motion_blur_to_video(
     if not cfg:
         raise ValueError("motion_blur_cfg is disabled or invalid.")
 
-    cap = cv2.VideoCapture(input_path)
-    if not cap.isOpened():
-        raise FileNotFoundError(f"Could not open video for motion blur: {input_path}")
-    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 1920)
-    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 1080)
-    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
-    cap.release()
+    from media_ingest import inspect_media, build_hdr_tonemap_filter, build_h264_encoder_args, read_exact_bytes
+    meta = inspect_media(input_path, detect_focus=False)
+    src_w = int(meta.get("width") or 1920)
+    src_h = int(meta.get("height") or 1080)
+    src_fps = float(meta.get("fps") or 25.0)
 
     out_w = int(target_w or src_w)
     out_h = int(target_h or src_h)
@@ -308,14 +311,16 @@ def apply_motion_blur_to_video(
     dec_cmd = [ffmpeg_exe, "-hide_banner", "-loglevel", "error"]
     if start_sec and float(start_sec) > 0:
         dec_cmd += ["-ss", f"{float(start_sec):.3f}"]
-    dec_cmd += ["-i", input_path]
     if duration_sec is not None and float(duration_sec) > 0:
         dec_cmd += ["-t", f"{float(duration_sec):.3f}"]
+    dec_cmd += ["-i", input_path, "-an", "-sn", "-dn"]
     vf_parts = []
-    if out_w != src_w or out_h != src_h:
-        vf_parts.append(f"scale={out_w}:{out_h}:flags=lanczos")
     if abs(out_fps - src_fps) > 0.1:
         vf_parts.append(f"fps={out_fps:.6f}")
+    if meta.get("is_hdr"):
+        vf_parts.append(build_hdr_tonemap_filter(meta))
+    if out_w != src_w or out_h != src_h:
+        vf_parts.append(f"scale={out_w}:{out_h}:flags=lanczos")
     if vf_parts:
         dec_cmd += ["-vf", ",".join(vf_parts)]
     dec_cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
@@ -323,36 +328,31 @@ def apply_motion_blur_to_video(
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
     def _build_enc_cmd(enc, dst_path):
-        c = [
+        return [
             ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
             "-f", "rawvideo", "-vcodec", "rawvideo",
             "-s", f"{out_w}x{out_h}", "-pix_fmt", "bgr24",
             "-r", f"{out_fps:.6f}", "-i", "-",
-        ]
-        if enc == "h264_amf":
-            c += ["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "13", "-qp_p", "13", "-pix_fmt", "yuv420p"]
-        elif enc == "h264_videotoolbox":
-            c += ["-c:v", "h264_videotoolbox", "-q:v", "72", "-allow_sw", "1", "-pix_fmt", "yuv420p"]
-        else:
-            c += ["-c:v", "libx264", "-preset", "fast", "-crf", "11", "-pix_fmt", "yuv420p"]
-        c += ["-an", dst_path]
-        return c
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv",
+        ] + build_h264_encoder_args(enc, crf=11, amf_qp=13, vt_q=72, preset="fast") + ["-an", dst_path]
 
     processor = OpticalFlowMotionBlur(out_w, out_h, cfg)
     frame_bytes = out_w * out_h * 3
 
     def _run_pass(enc):
+        import tempfile
         tmp_out = output_path + ".mb_tmp.mp4"
+        stderr_file = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
         dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        enc_proc = subprocess.Popen(_build_enc_cmd(enc, tmp_out), stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        enc_proc = subprocess.Popen(_build_enc_cmd(enc, tmp_out), stdin=subprocess.PIPE, stderr=stderr_file)
 
         frames_written = 0
         try:
             def _read_one():
-                raw = dec_proc.stdout.read(frame_bytes)
-                if len(raw) < frame_bytes:
+                raw = read_exact_bytes(dec_proc.stdout, frame_bytes)
+                if raw is None:
                     return None
-                return np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3)).copy()
+                return np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3))
 
             f_prev = None
             g_prev = None
@@ -402,13 +402,12 @@ def apply_motion_blur_to_video(
             if enc_proc.stdin and not enc_proc.stdin.closed:
                 enc_proc.stdin.close()
 
-        enc_err = ""
-        if enc_proc.stderr:
-            try:
-                enc_err = enc_proc.stderr.read().decode("utf-8", errors="replace")
-            finally:
-                enc_proc.stderr.close()
         ret = enc_proc.wait()
+        try:
+            stderr_file.seek(0)
+            enc_err = stderr_file.read().decode("utf-8", errors="replace")
+        finally:
+            stderr_file.close()
         if ret != 0 or frames_written == 0 or not os.path.exists(tmp_out):
             if os.path.exists(tmp_out):
                 try:

@@ -16,7 +16,6 @@ from video_masking import (
     CompiledLayerMask,
     estimate_tripod_alignment,
     estimate_seam_exposure_lut,
-    layers_cache_tag,
 )
 
 
@@ -131,7 +130,6 @@ class TestVideoMasking(unittest.TestCase):
         cm = CompiledLayerMask(w, h, "center_third")
         vis = cm.draw_seam_overlay(img, layer_index=1)
         self.assertEqual(vis.shape, img.shape)
-        self.assertNotEqual(layers_cache_tag([{"mask": "center_third"}]), layers_cache_tag([{"mask": "right_third"}]))
 
     def test_ai_subject_config_and_tv_range_opacity_solidification(self):
         cfg = parse_mask_config("ai_subject")

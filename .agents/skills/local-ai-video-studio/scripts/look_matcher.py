@@ -27,6 +27,8 @@ def _load_frame(path, timestamp_sec=0.0, crop_scale=1.0, focus_xy=(0.5, 0.35), t
             ]
             raw = subprocess.check_output(cmd)
             img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                raise RuntimeError(f"Failed to decode video frame from {path} at {timestamp_sec}s")
             ih, iw = img.shape[:2]
             cw = max(16, int(round(iw / float(crop_scale))))
             ch = max(16, int(round(ih / float(crop_scale))))
@@ -44,6 +46,8 @@ def _load_frame(path, timestamp_sec=0.0, crop_scale=1.0, focus_xy=(0.5, 0.35), t
             ]
             raw = subprocess.check_output(cmd)
             img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                raise RuntimeError(f"Failed to decode video frame from {path} at {timestamp_sec}s")
         return img
     img = cv2.imread(path, cv2.IMREAD_COLOR)
     if img is None:
@@ -159,6 +163,43 @@ def estimate_subject_relight(raw_bgr, ref_bgr, lut_path):
     }
 
 
+def fit_optical_slider_nudges(raw_bgr, ref_bgr, base_color_adjust=None):
+    """Computes safe optical-only slider nudges (brightness, temperature, tint, highlights)
+    to match a shoot's raw frame to the Golden Reference without AI matting or flicker."""
+    h, w = raw_bgr.shape[:2]
+    if ref_bgr.shape[:2] != (h, w):
+        ref_bgr = cv2.resize(ref_bgr, (w, h), interpolation=cv2.INTER_LANCZOS4)
+    graded = apply_color_adjust(raw_bgr, base_color_adjust) if base_color_adjust else raw_bgr
+
+    # Focus on central subject portrait region (face + shoulders)
+    y0, y1 = int(h * 0.18), int(h * 0.85)
+    x0, x1 = int(w * 0.18), int(w * 0.82)
+    g_sub = graded[y0:y1, x0:x1].astype(np.float32)
+    r_sub = ref_bgr[y0:y1, x0:x1].astype(np.float32)
+
+    g_luma = 0.114 * g_sub[:, :, 0] + 0.587 * g_sub[:, :, 1] + 0.299 * g_sub[:, :, 2]
+    r_luma = 0.114 * r_sub[:, :, 0] + 0.587 * r_sub[:, :, 1] + 0.299 * r_sub[:, :, 2]
+    d_bright = float(np.clip((np.median(r_luma) - np.median(g_luma)) * 0.55, -24.0, 24.0))
+    d_hi = float(np.clip((np.percentile(r_luma, 92) - np.percentile(g_luma, 92)) * 0.65 - d_bright * 0.5, -28.0, 20.0))
+
+    # Warmth (R - B) and green/magenta tint (G - (R+B)/2)
+    g_warm = float(np.mean(g_sub[:, :, 2] - g_sub[:, :, 0]))
+    r_warm = float(np.mean(r_sub[:, :, 2] - r_sub[:, :, 0]))
+    d_temp = float(np.clip((r_warm - g_warm) * 0.45, -18.0, 18.0))
+
+    g_gm = float(np.mean(g_sub[:, :, 1] - 0.5 * (g_sub[:, :, 2] + g_sub[:, :, 0])))
+    r_gm = float(np.mean(r_sub[:, :, 1] - 0.5 * (r_sub[:, :, 2] + r_sub[:, :, 0])))
+    d_tint = float(np.clip((g_gm - r_gm) * 0.45, -12.0, 12.0))
+
+    base = dict(base_color_adjust or {})
+    return {
+        "brightness": round(float(base.get("brightness", 0.0)) + d_bright, 1),
+        "temperature": round(float(base.get("temperature", 0.0)) + d_temp, 1),
+        "tint": round(float(base.get("tint", 0.0)) + d_tint, 1),
+        "highlights": round(float(base.get("highlights", 0.0)) + d_hi, 1),
+    }
+
+
 def build_golden_look(
     source_path,
     reference_path,
@@ -169,9 +210,41 @@ def build_golden_look(
     focus_xy=(0.50, 0.35),
     compare_jpg_path=None,
     title="StudioGoldenLook",
+    optical_only=True,
 ):
     raw_bgr = _load_frame(source_path, timestamp_sec=source_sec, crop_scale=crop_scale, focus_xy=focus_xy)
     ref_bgr = _load_frame(reference_path, timestamp_sec=ref_sec, crop_scale=1.0, focus_xy=(0.5, 0.5))
+
+    if optical_only:
+        presets_path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "references", "presets.json"))
+        base_ca = {}
+        if os.path.isfile(presets_path):
+            with open(presets_path, "r", encoding="utf-8") as pf:
+                base_ca = (json.load(pf).get("alexandra_golden_slate") or {}).get("color_adjust") or {}
+        nudges = fit_optical_slider_nudges(raw_bgr, ref_bgr, base_color_adjust=base_ca)
+        color_adjust = dict(base_ca)
+        color_adjust.update(nudges)
+        matched_bgr = apply_color_adjust(raw_bgr, color_adjust)
+        if compare_jpg_path:
+            os.makedirs(os.path.dirname(os.path.abspath(compare_jpg_path)), exist_ok=True)
+            pw, ph = 450, 800
+            panels = []
+            for label, im in [("RAW (cropped)", raw_bgr), ("OPTICAL (Golden Slate)", matched_bgr), ("REFERENCE (Golden)", ref_bgr)]:
+                p = cv2.resize(im, (pw, ph), interpolation=cv2.INTER_AREA)
+                cv2.rectangle(p, (0, 0), (pw, 38), (15, 15, 15), -1)
+                cv2.putText(p, label, (14, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
+                panels.append(p)
+            cv2.imwrite(compare_jpg_path, np.hstack(panels), [int(cv2.IMWRITE_JPEG_QUALITY), 93])
+        return {
+            "status": "ok",
+            "mode": "optical_only",
+            "recommended_optical_preset": "alexandra_golden_slate",
+            "slider_nudges": nudges,
+            "compare_jpg": os.path.abspath(compare_jpg_path) if compare_jpg_path else None,
+            "crop_scale": crop_scale,
+            "focus_xy": list(focus_xy),
+            "color_adjust": color_adjust,
+        }
 
     fit_subject_cube_lut(raw_bgr, ref_bgr, output_cube_path, title=title)
     relight_cfg = estimate_subject_relight(raw_bgr, ref_bgr, output_cube_path)

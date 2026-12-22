@@ -1,6 +1,5 @@
 import os
 import wave
-import json
 import subprocess
 import numpy as np
 
@@ -52,43 +51,6 @@ def _synthesize_sfx(kind, duration_sec=0.45, sr=SAMPLE_RATE):
         right = mono * np.sin(pan * np.pi * 0.5) * 0.75
         return left, right
 
-    if kind == "zoom_swoosh":
-        # Deep cinematic sub-swoosh + air rush
-        noise = rng.standard_normal(n).astype(np.float32)
-        b, a = signal.butter(2, [80.0 / (sr * 0.5), 1400.0 / (sr * 0.5)], btype="band")
-        air = signal.lfilter(b, a, noise).astype(np.float32)
-        sub = np.sin(2.0 * np.pi * (55.0 + 90.0 * np.sin(p * np.pi)) * t).astype(np.float32)
-        mono = (air * 0.45 + sub * 0.55) * (np.sin(p * np.pi) ** 1.5) * 0.75
-        return mono, mono * 0.96
-
-    if kind == "camera_shutter":
-        # Crisp mechanical shutter click at p=0.45 + flash capacitor shimmer
-        env_click1 = np.exp(-((p - 0.38) ** 2) / 0.0008).astype(np.float32)
-        env_click2 = np.exp(-((p - 0.52) ** 2) / 0.0012).astype(np.float32)
-        noise = rng.standard_normal(n).astype(np.float32)
-        b, a = signal.butter(2, [600.0 / (sr * 0.5), 6500.0 / (sr * 0.5)], btype="band")
-        mech = signal.lfilter(b, a, noise).astype(np.float32) * (env_click1 + 0.75 * env_click2)
-        flash_thump = np.sin(2.0 * np.pi * 120.0 * t).astype(np.float32) * env_click1 * 0.45
-        mono = (mech * 0.7 + flash_thump) * 0.8
-        return mono, mono
-
-    if kind == "bass_impact":
-        # 808 sub-bass drop + transient punch
-        attack_env = np.where(p < 0.25, p / 0.25, np.exp(-(p - 0.25) * 4.5)).astype(np.float32)
-        freq = 140.0 * np.exp(-p * 2.2) + 42.0
-        phase = 2.0 * np.pi * np.cumsum(freq) / float(sr)
-        sub = np.sin(phase).astype(np.float32) * attack_env
-        grit = np.tanh(sub * 2.2) * 0.65
-        return grit, grit
-
-    if kind == "film_roll":
-        # Analog film transport flutter + warm tape roll
-        noise = rng.standard_normal(n).astype(np.float32)
-        b, a = signal.butter(2, [250.0 / (sr * 0.5), 3200.0 / (sr * 0.5)], btype="band")
-        flutter = (0.6 + 0.4 * np.sin(2.0 * np.pi * 24.0 * t)).astype(np.float32)
-        mono = signal.lfilter(b, a, noise).astype(np.float32) * flutter * bell * 0.45
-        return mono, mono
-
     # Default: "shimmer_glow" (warm cinematic chord swell for light_leak / luma_fade / crossfade)
     freqs = [220.0, 277.18, 329.63, 440.0, 659.25]  # A major warm shimmer
     chord = np.zeros(n, dtype=np.float32)
@@ -109,30 +71,6 @@ def map_transition_to_sfx_kind(trans_type):
     if t.startswith("whip_pan"):
         return "whip_whoosh"
     return "shimmer_glow"
-
-
-def build_transition_sfx_track(transition_log, total_duration_sec, output_wav_path, master_volume=0.38):
-    """Builds a full-timeline stereo WAV track containing frame-accurate transition SFX hits
-    for every transition in `transition_log`."""
-    total_samples = max(int(round(total_duration_sec * SAMPLE_RATE)), SAMPLE_RATE // 2)
-    mix_l = np.zeros(total_samples, dtype=np.float32)
-    mix_r = np.zeros(total_samples, dtype=np.float32)
-
-    for tr in transition_log:
-        t_type = tr.get("type", "crossfade")
-        start_sec = float(tr.get("start_sec", 0.0))
-        dur_sec = max(float(tr.get("duration_sec", 0.45)), 0.25)
-        sfx_kind = map_transition_to_sfx_kind(t_type)
-
-        l_arr, r_arr = _synthesize_sfx(sfx_kind, duration_sec=dur_sec, sr=SAMPLE_RATE)
-        idx0 = max(0, int(round(start_sec * SAMPLE_RATE)))
-        idx1 = min(total_samples, idx0 + l_arr.size)
-        seg_len = idx1 - idx0
-        if seg_len > 0:
-            mix_l[idx0:idx1] += l_arr[:seg_len] * float(master_volume)
-            mix_r[idx0:idx1] += r_arr[:seg_len] * float(master_volume)
-
-    return _write_stereo_wav(output_wav_path, mix_l, mix_r, sr=SAMPLE_RATE)
 
 
 def analyze_audio_beats(audio_path, min_bpm=70.0, max_bpm=170.0):
@@ -217,13 +155,15 @@ def snap_clips_to_beats(clips, audio_path, audio_start_sec=0.0, target_clip_dur=
     updated = []
     for idx, c in enumerate(clips):
         clip = dict(c)
-        tr = clip.get("transition_to_next", {})
+        tr = clip.get("transition_to_next")
         if isinstance(tr, str):
-            tr_dur = 0.45
+            raw_t = tr.strip().lower()
+            tr_dur = 0.0 if raw_t in ("none", "cut", "hard_cut", "") else 0.45
         elif isinstance(tr, dict):
-            tr_dur = float(tr.get("duration_sec", 0.45))
+            raw_t = str(tr.get("type", "none") or "none").strip().lower()
+            tr_dur = 0.0 if raw_t in ("none", "cut", "hard_cut", "") else float(tr.get("duration_sec", 0.45))
         else:
-            tr_dur = 0.45
+            tr_dur = 0.0
         overlap_out = tr_dur if idx < len(clips) - 1 else 0.0
 
         desired_dur = float(clip.get("duration_sec") or target_clip_dur)
@@ -256,6 +196,23 @@ def snap_clips_to_beats(clips, audio_path, audio_start_sec=0.0, target_clip_dur=
     return updated, beat_info
 
 
+def _build_atempo_chain(speed_factor):
+    """Builds a valid FFmpeg atempo filter chain for any speed_factor in (0.1..10.0]."""
+    spd = float(speed_factor)
+    if abs(spd - 1.0) <= 0.01:
+        return None
+    stages = []
+    while spd > 2.0:
+        stages.append("atempo=2.0")
+        spd /= 2.0
+    while spd < 0.5:
+        stages.append("atempo=0.5")
+        spd /= 0.5
+    if abs(spd - 1.0) > 0.005 or not stages:
+        stages.append(f"atempo={spd:.4f}")
+    return ",".join(stages)
+
+
 def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=None, speed_factor=1.0):
     """Decodes an audio or video file's audio stream directly into (left_f32, right_f32) numpy arrays at `sr` Hz.
     Supports lossless direct trim from original camera files (avoiding double lossy AAC compression).
@@ -267,12 +224,13 @@ def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=No
     cmd = [ffmpeg_exe]
     if start_sec > 0:
         cmd += ["-ss", f"{start_sec:.3f}"]
-    cmd += ["-i", media_path]
+    # Place -t BEFORE -i so input source duration is trimmed cleanly before atempo scaling
     if duration_sec is not None and duration_sec > 0:
         cmd += ["-t", f"{duration_sec:.3f}"]
-    cmd += ["-vn"]
-    if abs(float(speed_factor) - 1.0) > 0.01 and 0.5 <= float(speed_factor) <= 2.0:
-        cmd += ["-af", f"atempo={float(speed_factor):.4f}"]
+    cmd += ["-i", media_path, "-vn"]
+    atempo = _build_atempo_chain(speed_factor)
+    if atempo:
+        cmd += ["-af", atempo]
     cmd += [
         "-ac", "2",
         "-ar", str(sr),
@@ -283,12 +241,14 @@ def decode_stereo_pcm(media_path, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=No
     if res.returncode != 0 or len(res.stdout) < 4:
         return None, None
 
-    raw = np.frombuffer(res.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-    if raw.size < 2:
+    raw_i16 = np.frombuffer(res.stdout, dtype=np.int16)
+    n_pairs = raw_i16.size // 2
+    if n_pairs < 1:
         return None, None
-    n_pairs = raw.size // 2
-    left = raw[0 : n_pairs * 2 : 2].copy()
-    right = raw[1 : n_pairs * 2 : 2].copy()
+    stereo = raw_i16[: n_pairs * 2].reshape(n_pairs, 2)
+    scale = np.float32(1.0 / 32768.0)
+    left = stereo[:, 0].astype(np.float32) * scale
+    right = stereo[:, 1].astype(np.float32) * scale
     return left, right
 
 
@@ -391,10 +351,33 @@ def ensure_rnnoise_model(allow_download=True):
     return None
 
 
+_FFMPEG_FILTER_CACHE = {}
+
+
+def _ffmpeg_has_filter(filter_name):
+    if filter_name in _FFMPEG_FILTER_CACHE:
+        return _FFMPEG_FILTER_CACHE[filter_name]
+    try:
+        res = subprocess.run(
+            [get_ffmpeg_exe(), "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        txt = (res.stdout or "") + (res.stderr or "")
+        found = f" {filter_name} " in txt
+    except Exception:
+        found = False
+    _FFMPEG_FILTER_CACHE[filter_name] = found
+    return found
+
+
 def escape_ffmpeg_filter_path(path):
-    """Escapes a filesystem path for FFmpeg filter options (handles Windows drive colons)."""
+    """Escapes a filesystem path for FFmpeg filter options (handles Windows drive colons and apostrophes)."""
     p = os.path.abspath(path).replace("\\", "/")
-    p = p.replace(":", "\\:").replace("'", "\\'")
+    p = p.replace(":", "\\:").replace("'", r"'\''")
     return f"'{p}'"
 
 
@@ -418,7 +401,7 @@ def build_voice_enhance_filter(voice_enhance, allow_download=True):
             "acompressor=threshold=-22dB:ratio=1.8:attack=15:release=150:makeup=1"
         )
     if mode in ("ai_studio", "voice_isolation", "neural", "isolate"):
-        rnn_path = ensure_rnnoise_model(allow_download=allow_download)
+        rnn_path = ensure_rnnoise_model(allow_download=allow_download) if _ffmpeg_has_filter("arnndn") else None
         if mode in ("voice_isolation", "isolate"):
             denoise_stage = (
                 f"arnndn=m={escape_ffmpeg_filter_path(rnn_path)}:mix=0.95,afftdn=nf=-28:tn=1"
@@ -460,40 +443,51 @@ def build_voice_enhance_filter(voice_enhance, allow_download=True):
 
 def process_voice_stem_ffmpeg(voice_l, voice_r, voice_enhance, sr=SAMPLE_RATE):
     """Applies `voice_enhance` (including local RNNoise neural voice isolation) strictly to the
-    dialogue voice stem BEFORE music and keyboard SFX are mixed. Uses <15 MB RAM in native FFmpeg C."""
+    dialogue voice stem BEFORE music and keyboard SFX are mixed. Pipes raw f32le directly
+    through a single FFmpeg process (zero temp WAV files, zero int16 quantization loss)."""
     af_chain = build_voice_enhance_filter(voice_enhance)
     if not af_chain or voice_l is None or voice_l.size == 0:
         return voice_l, voice_r
 
-    import tempfile
     ffmpeg_exe = get_ffmpeg_exe()
     n_samples = int(voice_l.size)
-    with tempfile.TemporaryDirectory(prefix="vstudio_ve_") as tmp:
-        in_wav = os.path.join(tmp, "voice_in.wav")
-        out_wav = os.path.join(tmp, "voice_out.wav")
-        _write_stereo_wav(in_wav, voice_l, voice_r, sr=sr)
+    interleaved = np.empty((n_samples, 2), dtype=np.float32)
+    interleaved[:, 0] = voice_l
+    interleaved[:, 1] = voice_r
+    raw_in = interleaved.tobytes()
+
+    def _run_chain(chain_str):
         cmd = [
-            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
-            "-i", in_wav,
-            "-af", af_chain,
-            "-ar", str(sr),
-            "-ac", "2",
-            "-c:a", "pcm_s16le",
-            out_wav,
+            ffmpeg_exe, "-hide_banner", "-loglevel", "error",
+            "-f", "f32le", "-ar", str(sr), "-ac", "2", "-i", "pipe:0",
+            "-af", chain_str,
+            "-ar", str(sr), "-ac", "2", "-f", "f32le", "pipe:1",
         ]
-        res = subprocess.run(cmd, capture_output=True)
-        if res.returncode != 0 or not os.path.exists(out_wav):
-            return voice_l, voice_r
-        out_l, out_r = decode_stereo_pcm(out_wav, sr=sr)
-        if out_l is None or out_l.size == 0:
-            return voice_l, voice_r
-        if out_l.size >= n_samples:
-            return out_l[:n_samples], out_r[:n_samples]
-        pad = n_samples - out_l.size
-        return (
-            np.pad(out_l, (0, pad), mode="constant"),
-            np.pad(out_r, (0, pad), mode="constant"),
-        )
+        return subprocess.run(cmd, input=raw_in, capture_output=True)
+
+    res = _run_chain(af_chain)
+    if (res.returncode != 0 or len(res.stdout) < 8) and "arnndn=" in af_chain:
+        import sys
+        print("  [warn] arnndn filter failed; falling back to dji_studio voice polish.", file=sys.stderr, flush=True)
+        fallback_chain = build_voice_enhance_filter("dji_studio", allow_download=False)
+        res = _run_chain(fallback_chain)
+    if res.returncode != 0 or len(res.stdout) < 8:
+        return voice_l, voice_r
+
+    out_f32 = np.frombuffer(res.stdout, dtype=np.float32)
+    n_out = out_f32.size // 2
+    if n_out < 1:
+        return voice_l, voice_r
+    out_st = out_f32[: n_out * 2].reshape(n_out, 2)
+    out_l = out_st[:, 0].copy()
+    out_r = out_st[:, 1].copy()
+    if n_out >= n_samples:
+        return out_l[:n_samples], out_r[:n_samples]
+    pad = n_samples - n_out
+    return (
+        np.pad(out_l, (0, pad), mode="constant"),
+        np.pad(out_r, (0, pad), mode="constant"),
+    )
 
 
 def apply_jl_cuts_to_audio_segments(clip_audio_segments):
@@ -538,8 +532,9 @@ def apply_jl_cuts_to_audio_segments(clip_audio_segments):
         l_req = max(0.0, float(seg.get("l_cut_sec", 0.0) or 0.0))
         if l_req > 0.01 and pos < len(primary_indices) - 1:
             actual_l = l_req
-            if src_total is not None and src_dur is not None:
-                avail_src = max(0.0, float(src_total) - (src_start + float(src_dur)))
+            eff_src_dur = float(src_dur) if src_dur is not None else (tl_dur * speed)
+            if src_total is not None:
+                avail_src = max(0.0, float(src_total) - (src_start + eff_src_dur))
                 actual_l = min(actual_l, avail_src / speed)
             if actual_l > 0.01:
                 if src_dur is not None:
@@ -693,6 +688,12 @@ def build_timeline_master_audio(
             src_off = float(ev.get("source_offset_sec", 0.0))
             if ev_type == "mechanical_keyboard" and os.path.exists(real_kb_wav):
                 l_s, r_s = decode_stereo_pcm(real_kb_wav, sr=SAMPLE_RATE, start_sec=src_off, duration_sec=ev_dur)
+                if (l_s is None or l_s.size == 0) and src_off > 0.0:
+                    l_s, r_s = decode_stereo_pcm(real_kb_wav, sr=SAMPLE_RATE, start_sec=0.0, duration_sec=ev_dur)
+                if l_s is None or l_s.size == 0:
+                    l_s, r_s = synthesize_mechanical_keyboard_sfx(
+                        duration_sec=ev_dur, sr=SAMPLE_RATE, chars=ev.get("chars"), seed=42 + ev_idx * 17
+                    )
                 if l_s is not None and l_s.size > 0:
                     # Smooth 35ms fade-in and 140ms fade-out so typing starts/stops naturally
                     fi_n = min(int(0.035 * SAMPLE_RATE), l_s.size // 4)
@@ -757,11 +758,15 @@ def build_timeline_master_audio(
             mus_r[:copy_n] = mr[:copy_n] * m_vol
 
             if auto_duck and has_clip_audio:
-                # Compute smooth speech envelope over ~180ms window to duck music when video clip audio is active
-                win_len = int(0.18 * SAMPLE_RATE)
+                # O(N) smooth speech envelope over ~180ms window (3000x faster than direct np.convolve)
+                win_len = max(1, int(0.18 * SAMPLE_RATE))
                 voice_energy = np.abs(voice_l) + np.abs(voice_r)
-                kernel = np.ones(win_len, dtype=np.float32) / float(win_len)
-                env = np.convolve(voice_energy, kernel, mode="same")
+                try:
+                    from scipy.ndimage import uniform_filter1d
+                    env = uniform_filter1d(voice_energy, size=win_len, mode="nearest")
+                except Exception:
+                    cs = np.cumsum(np.pad(voice_energy, (win_len // 2, win_len - 1 - win_len // 2), mode="edge"))
+                    env = (cs[win_len:] - np.concatenate(([0.0], cs[:-win_len - 1]))) / float(win_len)
                 duck_gain = np.clip(1.0 - (env * 4.5), 0.25, 1.0).astype(np.float32)
                 mus_l *= duck_gain
                 mus_r *= duck_gain
@@ -779,9 +784,19 @@ def build_timeline_master_audio(
     mix_l = voice_l + sfx_l + mus_l
     mix_r = voice_r + sfx_r + mus_r
 
-    # Soft knee limiter so peaks never clip above 0.96
-    mix_l = np.tanh(mix_l * 1.05) * 0.95
-    mix_r = np.tanh(mix_r * 1.05) * 0.95
+    # True threshold soft-knee limiter (100% transparent below 0.80, smoothly limits peaks above 0.80 to <= 0.94)
+    def _soft_limit(x, thresh=0.80, ceiling=0.94):
+        ax = np.abs(x)
+        over = ax > thresh
+        if not np.any(over):
+            return x
+        out = x.copy()
+        head = ceiling - thresh
+        out[over] = np.sign(x[over]) * (thresh + head * np.tanh((ax[over] - thresh) / head))
+        return out
+
+    mix_l = _soft_limit(mix_l)
+    mix_r = _soft_limit(mix_r)
 
     _write_stereo_wav(output_wav_path, mix_l, mix_r, sr=SAMPLE_RATE)
     return True
@@ -793,6 +808,15 @@ def build_timeline_master_audio(
 
 os.makedirs(WHISPER_CACHE_DIR, exist_ok=True)
 _WHISPER_MODELS = {}
+
+
+def unload_whisper_models():
+    """Frees cached faster-whisper models (~1.5-2.2 GB RAM) before heavy 4K rendering or visual indexing."""
+    global _WHISPER_MODELS
+    if _WHISPER_MODELS:
+        _WHISPER_MODELS.clear()
+        import gc
+        gc.collect()
 
 
 def normalize_romanian_diacritics(text):
@@ -827,13 +851,15 @@ def write_srt_file(subtitles, srt_path):
     """Writes a list of subtitle dicts [{'start_sec', 'end_sec', 'text'}] to a UTF-8 .srt file."""
     os.makedirs(os.path.dirname(os.path.abspath(srt_path)), exist_ok=True)
     lines = []
-    for idx, sub in enumerate(subtitles, start=1):
+    out_idx = 0
+    for sub in subtitles:
         t0 = format_srt_timestamp(sub.get("start_sec", 0.0))
         t1 = format_srt_timestamp(sub.get("end_sec", 2.0))
         txt = normalize_romanian_diacritics(sub.get("text", ""))
         if not txt:
             continue
-        lines.append(f"{idx}\n{t0} --> {t1}\n{txt}\n")
+        out_idx += 1
+        lines.append(f"{out_idx}\n{t0} --> {t1}\n{txt}\n")
     with open(srt_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return srt_path
@@ -934,6 +960,17 @@ def detect_audio_silences(media_path, noise_db=-34.0, min_silence_sec=0.45):
                 "duration_sec": round(dur_s, 2),
             })
             cur_start = None
+    if cur_start is not None:
+        try:
+            meta_dur = float(inspect_media(media_path, detect_focus=False).get("duration_sec") or 0.0)
+            if meta_dur > cur_start + float(min_silence_sec):
+                silences.append({
+                    "start_sec": round(cur_start, 2),
+                    "end_sec": round(meta_dur, 2),
+                    "duration_sec": round(meta_dur - cur_start, 2),
+                })
+        except Exception:
+            pass
     return silences
 
 
@@ -1042,6 +1079,12 @@ def transcribe_media_ro(
                     "text": _join_ro_words(buf_words),
                     "words": buf_words,
                 })
+
+        # Prevent 0.65s minimum cue floor from overlapping the next cue
+        for i in range(len(cues) - 1):
+            nxt_s = float(cues[i + 1]["start_sec"])
+            if float(cues[i]["end_sec"]) > nxt_s - 0.02:
+                cues[i]["end_sec"] = round(max(float(cues[i]["start_sec"]) + 0.05, nxt_s - 0.02), 3)
 
         if max_lines is not None:
             for c in cues:

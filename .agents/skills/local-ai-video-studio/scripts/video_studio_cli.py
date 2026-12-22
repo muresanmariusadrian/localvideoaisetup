@@ -1,11 +1,13 @@
 import os
 import sys
+import copy
 import time
 import json
 import hashlib
 import argparse
 import tempfile
 import subprocess
+from collections import deque
 import numpy as np
 import cv2
 
@@ -15,8 +17,6 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 from studio_platform import (
-    IS_WINDOWS,
-    IS_MACOS,
     PLATFORM_NAME,
     DEFAULT_EXPORT_DIR,
     QC_SCRATCH_DIR,
@@ -33,16 +33,15 @@ from media_ingest import (
 )
 from transitions_and_fx import (
     MODEL_CACHE_DIR,
-    COLOR_GRADE_PRESETS,
     BW_STYLES,
     PICTURE_LAYOUT_PRESETS,
-    TITLE_STYLES,
     SUBTITLE_STYLES,
     PRO_TRANSITION_TYPES,
     render_transition_frames,
     apply_color_grade,
     apply_color_adjust,
     has_active_color_adjust,
+    merge_color_adjust,
     apply_bw_blend,
     apply_clip_bw_fade,
     apply_color_fades,
@@ -83,7 +82,6 @@ from video_masking import (
     MASK_PRESETS,
     MASK_TYPES,
     CompiledLayerMask,
-    parse_mask_config,
     extract_ai_subject_matte_video,
 )
 from ai_workflow import (
@@ -130,6 +128,7 @@ from auto_reframe import (
 
 NORM_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "norm_clips")
 MATTE_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "matte_cache")
+REFRAME_CACHE_DIR = os.path.join(MODEL_CACHE_DIR, "reframe_cache")
 os.makedirs(NORM_CACHE_DIR, exist_ok=True)
 os.makedirs(MATTE_CACHE_DIR, exist_ok=True)
 PRESETS_JSON_PATH = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "references", "presets.json"))
@@ -151,6 +150,7 @@ def compute_norm_cache_path(
     stabilize=None,
     motion_blur=None,
     auto_reframe=None,
+    quality_tier="hq",
 ):
     """Canonical cache path generator shared by prepare_clip_stream and _estimate_clip_info."""
     dur_val = float(duration_sec) if duration_sec is not None else None
@@ -160,23 +160,23 @@ def compute_norm_cache_path(
     mb_suffix = f"_{mb_tag}" if mb_tag != "nomb" else ""
     rf_tag = reframe_cache_tag(auto_reframe)
     rf_suffix = f"_{rf_tag}" if rf_tag != "noreframe" else ""
+    qt_suffix = f"_{quality_tier}" if quality_tier and quality_tier != "hq" else ""
     key = (
         f"{os.path.abspath(path)}_{int(mtime)}_{float(start_sec)}_{dur_val}_"
         f"{float(norm_speed)}_{int(target_w)}x{int(target_h)}_{int(norm_fps)}_"
-        f"{fit_mode}_{focus_xy}_{float(ffmpeg_crop_scale):.3f}{stab_suffix}{mb_suffix}{rf_suffix}_v4_vidonly"
+        f"{fit_mode}_{focus_xy}_{float(ffmpeg_crop_scale):.3f}{stab_suffix}{mb_suffix}{rf_suffix}{qt_suffix}_v5_vidonly"
     )
     norm_name = hashlib.md5(key.encode("utf-8")).hexdigest()[:14]
     return os.path.join(NORM_CACHE_DIR, f"norm_{norm_name}.mp4")
 
 
-def prune_norm_cache(max_bytes=2 * 1024 * 1024 * 1024, max_age_days=14, remove_all=False):
-    """Evicts old or excess files from models/norm_clips using LRU (atime/mtime) policy."""
-    if not os.path.isdir(NORM_CACHE_DIR):
-        return {"removed_files": 0, "freed_mb": 0.0, "remaining_files": 0, "remaining_mb": 0.0}
+def _prune_cache_dir(cache_dir, max_bytes, max_age_days, remove_all=False):
+    if not os.path.isdir(cache_dir):
+        return {"removed_files": 0, "freed_bytes": 0, "remaining_files": 0, "remaining_bytes": 0}
     now = time.time()
     cutoff = now - float(max_age_days) * 86400.0
     entries = []
-    for de in os.scandir(NORM_CACHE_DIR):
+    for de in os.scandir(cache_dir):
         if not de.is_file():
             continue
         try:
@@ -188,7 +188,6 @@ def prune_norm_cache(max_bytes=2 * 1024 * 1024 * 1024, max_age_days=14, remove_a
     removed = 0
     freed = 0
     kept = []
-    # 1. Remove expired or all if requested
     for fpath, sz, ts in entries:
         if remove_all or ts < cutoff:
             try:
@@ -200,7 +199,6 @@ def prune_norm_cache(max_bytes=2 * 1024 * 1024 * 1024, max_age_days=14, remove_a
         else:
             kept.append((fpath, sz, ts))
 
-    # 2. Enforce max_bytes cap (oldest first)
     kept.sort(key=lambda x: x[2])
     total_sz = sum(x[1] for x in kept)
     final_kept = []
@@ -218,9 +216,34 @@ def prune_norm_cache(max_bytes=2 * 1024 * 1024 * 1024, max_age_days=14, remove_a
 
     return {
         "removed_files": removed,
-        "freed_mb": round(freed / (1024.0 * 1024.0), 1),
+        "freed_bytes": freed,
         "remaining_files": len(final_kept),
-        "remaining_mb": round(sum(x[1] for x in final_kept) / (1024.0 * 1024.0), 1),
+        "remaining_bytes": sum(x[1] for x in final_kept),
+    }
+
+
+def prune_norm_cache(max_bytes=2 * 1024 * 1024 * 1024, max_age_days=14, remove_all=False, include_aux_caches=True):
+    """Evicts old or excess files from models/norm_clips (and matte_cache/reframe_cache) using LRU policy."""
+    r_norm = _prune_cache_dir(NORM_CACHE_DIR, max_bytes=max_bytes, max_age_days=max_age_days, remove_all=remove_all)
+    total_removed = r_norm["removed_files"]
+    total_freed = r_norm["freed_bytes"]
+    total_rem_files = r_norm["remaining_files"]
+    total_rem_bytes = r_norm["remaining_bytes"]
+    if include_aux_caches:
+        for aux_dir, aux_cap in (
+            (MATTE_CACHE_DIR, max(max_bytes // 2, 512 * 1024 * 1024)),
+            (REFRAME_CACHE_DIR, 256 * 1024 * 1024),
+        ):
+            r_aux = _prune_cache_dir(aux_dir, max_bytes=aux_cap, max_age_days=max_age_days, remove_all=remove_all)
+            total_removed += r_aux["removed_files"]
+            total_freed += r_aux["freed_bytes"]
+            total_rem_files += r_aux["remaining_files"]
+            total_rem_bytes += r_aux["remaining_bytes"]
+    return {
+        "removed_files": total_removed,
+        "freed_mb": round(total_freed / (1024.0 * 1024.0), 1),
+        "remaining_files": total_rem_files,
+        "remaining_mb": round(total_rem_bytes / (1024.0 * 1024.0), 1),
     }
 
 
@@ -259,7 +282,8 @@ def resolve_timeline_presets_and_questions(raw_tl):
     presets = load_studio_presets()
 
     # 1. Apply named studio preset if `preset` (or `studio_preset`) matches a key in presets.json
-    preset_name = tl.get("studio_preset") or (tl.get("preset") if str(tl.get("preset", "")).strip() in presets else None)
+    raw_preset = str(tl.get("studio_preset") or tl.get("preset") or "").strip()
+    preset_name = raw_preset if raw_preset in presets else None
     q_defaults = {
         "font": "georgia",
         "size": 84,
@@ -276,23 +300,30 @@ def resolve_timeline_presets_and_questions(raw_tl):
         p_cfg = presets[preset_name]
         if isinstance(p_cfg.get("question_defaults"), dict):
             q_defaults.update(p_cfg["question_defaults"])
+        if isinstance(tl.get("question_defaults"), dict):
+            q_defaults.update(tl["question_defaults"])
         merged = {}
         for k, v in p_cfg.items():
             if k in ("description", "question_defaults"):
                 continue
-            merged[k] = dict(v) if isinstance(v, dict) else v
+            merged[k] = copy.deepcopy(v)
         for k, v in tl.items():
             if k == "color_adjust" and isinstance(v, dict) and isinstance(merged.get("color_adjust"), dict):
                 if len(v) == 0:
                     merged["color_adjust"] = {}
                 else:
-                    ca = dict(merged["color_adjust"])
+                    ca = copy.deepcopy(merged["color_adjust"])
                     ca.update(v)
                     merged["color_adjust"] = ca
             else:
                 merged[k] = v
         tl = merged
         tl["_resolved_preset"] = preset_name
+    else:
+        if isinstance(tl.get("question_defaults"), dict):
+            q_defaults.update(tl["question_defaults"])
+        if raw_preset and raw_preset.lower() != "none" and raw_preset.lower() not in X264_PRESET_NAMES:
+            tl["_unknown_preset"] = raw_preset
 
     # 2. Expand high-level `questions[]` into typewriter header cues + voice mutes + keyboard SFX
     questions = tl.get("questions")
@@ -341,7 +372,7 @@ def resolve_timeline_presets_and_questions(raw_tl):
 
             if bool(q.get("sfx", q_defaults["sfx"])):
                 s_start = float(q.get("sfx_start_sec", max(0.0, q_start - 0.07)))
-                s_dur = float(q.get("sfx_duration_sec", min(q_dur, type_dur + 0.45)))
+                s_dur = float(q.get("sfx_duration_sec", min(q_dur, type_dur + 0.08)))
                 s_off = float(q.get("sfx_offset_sec", kb_offsets[q_idx % len(kb_offsets)]))
                 sfx_evs.append({
                     "type": q.get("sfx_type", q_defaults["sfx_type"]),
@@ -349,6 +380,7 @@ def resolve_timeline_presets_and_questions(raw_tl):
                     "duration_sec": round(max(0.3, s_dur), 3),
                     "source_offset_sec": s_off,
                     "volume": float(q.get("sfx_volume", q_defaults["sfx_volume"])),
+                    "chars": len(q_text),
                 })
 
         subs.sort(key=lambda c: float(c.get("start_sec", 0.0)))
@@ -508,6 +540,20 @@ def cmd_analyze(args):
             max_chars_per_cue=int(getattr(args, "max_chars", 28)),
             max_lines=int(getattr(args, "max_lines", 1)),
         )
+        # Release Whisper RAM (~1.5-2.2 GB) before decoding 4K frames for --visual
+        try:
+            from audio_engine import unload_whisper_models
+            unload_whisper_models()
+        except Exception:
+            pass
+
+    audio_effectively_silent = False
+    if not has_audio:
+        audio_effectively_silent = True
+    elif silences and meta.get("duration_sec", 0.0) > 0.5:
+        total_sil = sum(float(s.get("duration_sec", 0.0)) for s in silences)
+        if total_sil >= float(meta["duration_sec"]) * 0.96 and not (tr_full and tr_full.get("cues")):
+            audio_effectively_silent = True
 
     visual_info = None
     if getattr(args, "visual", False) and meta.get("media_type") == "video":
@@ -532,6 +578,7 @@ def cmd_analyze(args):
             "fps": meta.get("fps"),
             "duration_sec": meta.get("duration_sec"),
             "has_audio": has_audio,
+            "audio_effectively_silent": audio_effectively_silent,
             "is_hdr": meta.get("is_hdr", False),
             "auto_focus_xy": visual_info["recommended_focus_xy"] if visual_info else meta.get("auto_focus_xy"),
         },
@@ -624,7 +671,7 @@ def cmd_draft(args):
         duration_sec=dur_sec,
         silences=silences,
         cues=cues,
-        preset=getattr(args, "preset", "alexandra_reel"),
+        preset=getattr(args, "preset", "alexandra_golden_slate"),
         auto_cut=not bool(getattr(args, "no_auto_cut", False)),
         alternate_crops=not bool(getattr(args, "no_alternate_crops", False)),
         crop_cycle=crop_cycle,
@@ -868,9 +915,6 @@ def cmd_transcribe(args):
         clips = tl.get("clips", [])
         if not clips:
             raise ValueError("Timeline JSON contains no clips.")
-        first_meta = inspect_media(clips[0]["path"], detect_focus=False)
-        fps = resolve_fps(resolved_tl.get("fps", "source"), first_meta)
-
         all_cues = []
         cursor_sec = 0.0
         prev_overlap_sec = 0.0
@@ -878,19 +922,26 @@ def cmd_transcribe(args):
         for idx, clip_cfg in enumerate(clips):
             c_path = clip_cfg["path"]
             meta = inspect_media(c_path, detect_focus=False)
-            next_trans = clip_cfg.get("transition_to_next", {})
+            next_trans = clip_cfg.get("transition_to_next")
             if isinstance(next_trans, str):
-                next_trans = {"type": next_trans, "duration_sec": 0.45}
-            trans_out_sec = float(next_trans.get("duration_sec", 0.45)) if idx < len(clips) - 1 else 0.0
+                next_trans = {"type": next_trans}
+            elif not isinstance(next_trans, dict):
+                next_trans = {}
+            raw_t_type = str(next_trans.get("type", "none") or "none").strip().lower()
+            if raw_t_type in ("none", "cut", "hard_cut", "") or idx >= len(clips) - 1:
+                trans_out_sec = 0.0
+            else:
+                def_d = 0.60 if raw_t_type == "dip_to_black" else (0.65 if raw_t_type in ("bw_fade", "bw_dissolve") else (0.30 if raw_t_type.startswith("whip_pan") else 0.50))
+                trans_out_sec = max(0.0, float(next_trans.get("duration_sec", def_d)))
 
             if meta["media_type"] == "photo":
                 c_dur = float(clip_cfg.get("duration_sec", 2.5))
             else:
                 start_s = float(clip_cfg.get("start_sec", 0.0))
                 raw_dur = clip_cfg.get("duration_sec", None)
-                c_dur = float(raw_dur) if raw_dur is not None else max(float(meta.get("duration_sec", 3.0)) - start_s, 0.5)
+                src_dur = float(raw_dur) if raw_dur is not None else max(float(meta.get("duration_sec", 3.0)) - start_s, 0.5)
                 speed = float(clip_cfg.get("speed", 1.0))
-                c_dur = c_dur / max(speed, 0.1)
+                c_dur = src_dur / max(speed, 0.1)
 
                 if meta.get("has_audio") and not clip_cfg.get("mute", False) and abs(speed - 1.0) < 0.05:
                     tr_res = transcribe_media_ro(
@@ -899,23 +950,42 @@ def cmd_transcribe(args):
                         model_size=model_size,
                         max_words_per_cue=max_words,
                         max_chars_per_cue=max_chars,
-                        start_offset_sec=cursor_sec - prev_overlap_sec,
+                        start_offset_sec=max(0.0, cursor_sec - prev_overlap_sec),
                         clip_start_sec=start_s,
-                        clip_duration_sec=c_dur,
+                        clip_duration_sec=src_dur,
                         max_lines=max_lines,
                     )
                     for cue in tr_res.get("cues", []):
                         cue["style"] = style
                         all_cues.append(cue)
 
-            cursor_sec += c_dur - prev_overlap_sec
+            if trans_out_sec > 0.0:
+                trans_out_sec = min(trans_out_sec, max(c_dur * 0.45, 0.1), max(c_dur - prev_overlap_sec - 0.1, 0.0))
+            cursor_sec = max(0.0, cursor_sec - prev_overlap_sec) + c_dur
             prev_overlap_sec = trans_out_sec
+
+        try:
+            from audio_engine import unload_whisper_models
+            unload_whisper_models()
+        except Exception:
+            pass
 
         tl["subtitle_style"] = style
         tl["subtitles"] = all_cues
-        out_json = args.output or in_path
-        with open(out_json, "w", encoding="utf-8") as f:
-            json.dump(tl, f, indent=2, ensure_ascii=False)
+        out_json = os.path.abspath(args.output or in_path)
+        tl_dir = os.path.dirname(out_json) or "."
+        fd, tmp_p = tempfile.mkstemp(prefix=".tl_tr_", suffix=".tmp", dir=tl_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(tl, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_p, out_json)
+        except Exception:
+            if os.path.exists(tmp_p):
+                try:
+                    os.remove(tmp_p)
+                except OSError:
+                    pass
+            raise
 
         srt_path = getattr(args, "srt", None) or (os.path.splitext(out_json)[0] + f".{lang}.srt")
         write_srt_file(all_cues, srt_path)
@@ -1080,6 +1150,8 @@ class FFmpegFramePipe:
             "-r", str(fps),
             "-i", "-",
         ]
+        # Explicit BT.709 RGB->YUV matrix conversion so Rec.709 tags match actual chroma math (zero skin-tone shift)
+        cmd += ["-vf", "scale=out_color_matrix=bt709:out_range=tv"]
         if self.encoder == "h264_amf":
             cmd += [
                 "-c:v", "h264_amf",
@@ -1087,6 +1159,10 @@ class FFmpegFramePipe:
                 "-rc", "cqp",
                 "-qp_i", str(crf),
                 "-qp_p", str(crf),
+                "-profile:v", "high",
+                "-level", str(level),
+                "-maxrate", str(maxrate),
+                "-bufsize", str(bufsize),
                 "-pix_fmt", "yuv420p",
                 "-color_range", "tv",
                 "-color_primaries", "bt709",
@@ -1102,6 +1178,9 @@ class FFmpegFramePipe:
                 "-q:v", str(vt_q),
                 "-allow_sw", "1",
                 "-profile:v", "high",
+                "-level", str(level),
+                "-maxrate", str(maxrate),
+                "-bufsize", str(bufsize),
                 "-pix_fmt", "yuv420p",
                 "-color_range", "tv",
                 "-color_primaries", "bt709",
@@ -1128,7 +1207,8 @@ class FFmpegFramePipe:
                 "-movflags", "+faststart",
                 output_path,
             ]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._stderr_file = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=self._stderr_file)
 
     def write(self, frame_bgr):
         if frame_bgr.shape[1] != self.width or frame_bgr.shape[0] != self.height:
@@ -1138,10 +1218,20 @@ class FFmpegFramePipe:
         self.frame_count += 1
 
     def close(self):
-        if self.proc.stdin:
-            self.proc.stdin.close()
-        stderr_bytes = self.proc.stderr.read() if self.proc.stderr else b""
-        ret = self.proc.wait()
+        try:
+            if self.proc.stdin:
+                try:
+                    self.proc.stdin.close()
+                except OSError:
+                    pass
+            ret = self.proc.wait()
+            self._stderr_file.seek(0)
+            stderr_bytes = self._stderr_file.read()
+        finally:
+            try:
+                self._stderr_file.close()
+            except Exception:
+                pass
         if ret != 0:
             raise RuntimeError(f"FFmpeg encoding failed (exit {ret}): {stderr_bytes.decode('utf-8', errors='replace')}")
 
@@ -1165,7 +1255,7 @@ def prepare_clip_stream(
     fit_mode = clip_cfg.get("fit_mode", "smart_crop")
     focus_xy = clip_cfg.get("focus_xy", None)
     color_grade = clip_cfg.get("color_grade", global_color_grade)
-    color_adjust = clip_cfg.get("color_adjust", global_color_adjust)
+    color_adjust = merge_color_adjust(global_color_adjust, clip_cfg.get("color_adjust"))
     use_color_adjust = has_active_color_adjust(color_adjust)
     clip_bw_fade = clip_cfg.get("bw_fade", None)
     title_overlay = clip_cfg.get("title_overlay", None)
@@ -1238,6 +1328,7 @@ def prepare_clip_stream(
     ffmpeg_crop_scale = crop_scale if (fit_mode == "smart_crop" and crop_scale > 1.002 and not eased_zoom_cfg) else 1.0
     post_crop_scale = 1.0 if ffmpeg_crop_scale > 1.002 else crop_scale
 
+    quality_tier = "hw" if encoder in ("h264_amf", "h264_videotoolbox") else "hq"
     norm_path = compute_norm_cache_path(
         path=path,
         mtime=mtime,
@@ -1253,20 +1344,44 @@ def prepare_clip_stream(
         stabilize=clip_stabilize,
         motion_blur=clip_motion_blur,
         auto_reframe=clip_auto_reframe,
+        quality_tier=quality_tier,
     )
+    if clip_auto_reframe and clip_stabilize:
+        print("  [warn] Both auto_reframe and stabilize are set; prioritizing stabilize.", file=sys.stderr, flush=True)
     if clip_auto_reframe and not clip_stabilize:
-        reframe_and_normalize_clip(
-            path,
-            norm_path,
-            target_w=target_w,
-            target_h=target_h,
-            target_fps=norm_fps,
-            start_sec=start_sec,
-            duration_sec=duration_sec,
-            speed_factor=norm_speed,
-            crop_scale=ffmpeg_crop_scale,
-            reframe_cfg=clip_auto_reframe,
-        )
+        stage_rf = (norm_path + ".pre_mb.mp4") if clip_motion_blur else norm_path
+        if not (os.path.exists(norm_path) and os.path.getsize(norm_path) > 4096):
+            reframe_and_normalize_clip(
+                path,
+                stage_rf,
+                target_w=target_w,
+                target_h=target_h,
+                target_fps=norm_fps,
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+                speed_factor=norm_speed,
+                crop_scale=ffmpeg_crop_scale,
+                reframe_cfg=clip_auto_reframe,
+                encoder=encoder,
+            )
+            if clip_motion_blur:
+                from motion_blur import apply_motion_blur_to_video
+                try:
+                    apply_motion_blur_to_video(
+                        input_path=stage_rf,
+                        output_path=norm_path,
+                        motion_blur_cfg=clip_motion_blur,
+                        target_w=target_w,
+                        target_h=target_h,
+                        target_fps=norm_fps,
+                        encoder=encoder,
+                    )
+                finally:
+                    if os.path.exists(stage_rf):
+                        try:
+                            os.remove(stage_rf)
+                        except OSError:
+                            pass
     else:
         normalize_video_clip(
             path,
@@ -1284,6 +1399,11 @@ def prepare_clip_stream(
             stabilize=clip_stabilize,
             motion_blur=clip_motion_blur,
         )
+    if os.path.exists(norm_path):
+        try:
+            os.utime(norm_path, None)
+        except OSError:
+            pass
     cap_probe = cv2.VideoCapture(norm_path)
     src_v_frames = max(int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)), 1)
     cap_probe.release()
@@ -1359,7 +1479,10 @@ def prepare_clip_stream(
             )
         lyr_delay_sec = max(0.0, float(lyr.get("delay_sec", 0.0) or 0.0))
         hold_last_mode = str(lyr.get("hold_last_mode", "freeze") or "freeze").strip().lower()
-        pp_tail_frames = min(90, max(4, int(round(float(lyr.get("ping_pong_tail_sec", 0.28) or 0.28) * norm_fps))))
+        # Cap ping-pong tail buffer to <=256 MB per layer so 4K renders never OOM on 16 GB laptops
+        frame_bytes = max(int(target_w) * int(target_h) * 3, 1)
+        max_pp_by_ram = max(4, min(90, (256 * 1024 * 1024) // frame_bytes))
+        pp_tail_frames = min(max_pp_by_ram, max(4, int(round(float(lyr.get("ping_pong_tail_sec", 0.28) or 0.28) * norm_fps))))
         pp_slow = max(1, int(lyr.get("ping_pong_slow", 2) or 2))
         prepared_layers.append({
             "norm_path": lyr_norm_path,
@@ -1420,7 +1543,7 @@ def prepare_clip_stream(
             matte_first.append(None)
             layer_last.append(None)
             matte_last.append(None)
-            layer_tail_buf.append([])
+            layer_tail_buf.append(deque(maxlen=pl["pp_tail_frames"]))
             layer_pp_step.append(0)
         title_plate = build_title_overlay_plate(target_w, target_h, title_overlay) if title_overlay else None
 
@@ -1452,13 +1575,16 @@ def prepare_clip_stream(
                     mf = matte_first[l_i]
                 else:
                     ok_l, lf = layer_caps[l_i].read()
+                    mf = None
+                    if matte_caps[l_i] is not None:
+                        ok_m, mf_read = matte_caps[l_i].read()
+                        if ok_m and mf_read is not None:
+                            matte_last[l_i] = mf_read
+                            mf = mf_read
                     if ok_l and lf is not None:
                         layer_last[l_i] = lf
                         if pl["hold_last_mode"] == "ping_pong":
-                            tbuf = layer_tail_buf[l_i]
-                            tbuf.append(lf)
-                            if len(tbuf) > pl["pp_tail_frames"]:
-                                tbuf.pop(0)
+                            layer_tail_buf[l_i].append((lf, mf))
                     elif pl["hold_last_frame"] and layer_last[l_i] is not None:
                         if pl["hold_last_mode"] == "ping_pong" and len(layer_tail_buf[l_i]) >= 3:
                             tbuf = layer_tail_buf[l_i]
@@ -1472,19 +1598,21 @@ def prepare_clip_stream(
                             i0 = int(np.floor(idx_f))
                             i1 = min(i0 + 1, n_tb - 1)
                             frac = float(idx_f - i0)
-                            lf = cv2.addWeighted(tbuf[i0], 1.0 - frac, tbuf[i1], frac, 0.0) if frac > 0.02 else tbuf[i0]
+                            f0, m0 = tbuf[i0]
+                            f1, m1 = tbuf[i1]
+                            lf = cv2.addWeighted(f0, 1.0 - frac, f1, frac, 0.0) if frac > 0.02 else f0
+                            if m0 is not None and m1 is not None:
+                                mf = cv2.addWeighted(m0, 1.0 - frac, m1, frac, 0.0) if frac > 0.02 else m0
+                            elif m0 is not None:
+                                mf = m0
+                            else:
+                                mf = matte_last[l_i]
                         else:
                             lf = layer_last[l_i]
+                            if mf is None and matte_last[l_i] is not None:
+                                mf = matte_last[l_i]
                     else:
                         continue
-                    mf = None
-                    if matte_caps[l_i] is not None:
-                        ok_m, mf_read = matte_caps[l_i].read()
-                        if ok_m and mf_read is not None:
-                            matte_last[l_i] = mf_read
-                            mf = mf_read
-                        elif pl["hold_last_frame"] and matte_last[l_i] is not None:
-                            mf = matte_last[l_i]
                 pl["compiled_mask"].composite_onto(
                     canvas,
                     lf,
@@ -1675,12 +1803,30 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
     step = 1 if total_frames <= 1800 else max(1, total_frames // 900)
     prev_luma = None
 
+    num_thumbs = min(12, max(total_frames, 1))
+    sample_indices = np.linspace(0, max(total_frames - 1, 0), num_thumbs, dtype=int).tolist()
+    sample_set = set(sample_indices)
+    sampled_thumbs = {}
+
+    w_vid = meta.get("width", 1080)
+    h_vid = meta.get("height", 1920)
+    is_vert = h_vid >= w_vid
+    thumb_w = 270 if is_vert else 400
+    thumb_h = int(round(thumb_w * (h_vid / max(w_vid, 1))))
+
     idx = 0
     while True:
+        need_metrics = (idx % step == 0)
+        need_thumb = (idx in sample_set)
+        if not need_metrics and not need_thumb:
+            if not cap.grab():
+                break
+            idx += 1
+            continue
         ok, frame = cap.read()
-        if not ok:
+        if not ok or frame is None:
             break
-        if idx % step == 0:
+        if need_metrics:
             small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             mean_l = float(np.mean(gray))
@@ -1697,35 +1843,21 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
             if prev_luma is not None and abs(mean_l - prev_luma) > 65.0:
                 abrupt_jumps.append({"frame": idx, "time_sec": t_sec, "delta_luma": round(abs(mean_l - prev_luma), 2)})
             prev_luma = mean_l
+        if need_thumb:
+            th = cv2.resize(frame, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
+            t_sec = idx / float(fps)
+            cv2.rectangle(th, (0, 0), (thumb_w, 34), (18, 18, 18), -1)
+            label = f"F:{idx} | {t_sec:.2f}s"
+            cv2.putText(th, label, (8, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 255, 160), 1, cv2.LINE_AA)
+            cv2.rectangle(th, (0, 0), (thumb_w - 1, thumb_h - 1), (70, 70, 70), 1)
+            sampled_thumbs[idx] = th
         idx += 1
 
-    num_thumbs = min(12, max(total_frames, 1))
-    sample_indices = np.linspace(0, max(total_frames - 1, 0), num_thumbs, dtype=int).tolist()
-
-    thumbs = []
-    w_vid = meta.get("width", 1080)
-    h_vid = meta.get("height", 1920)
-    is_vert = h_vid >= w_vid
-    thumb_w = 270 if is_vert else 400
-    thumb_h = int(round(thumb_w * (h_vid / max(w_vid, 1))))
-
-    for f_idx in sample_indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            continue
-        th = cv2.resize(frame, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
-        t_sec = f_idx / float(fps)
-        cv2.rectangle(th, (0, 0), (thumb_w, 34), (18, 18, 18), -1)
-        label = f"F:{f_idx} | {t_sec:.2f}s"
-        cv2.putText(th, label, (8, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 255, 160), 1, cv2.LINE_AA)
-        cv2.rectangle(th, (0, 0), (thumb_w - 1, thumb_h - 1), (70, 70, 70), 1)
-        thumbs.append(th)
-
     cap.release()
+    thumbs = [sampled_thumbs[f_idx] for f_idx in sample_indices if f_idx in sampled_thumbs]
 
     cols = 4
-    rows = int(np.ceil(len(thumbs) / float(cols)))
+    rows = max(1, int(np.ceil(len(thumbs) / float(cols))))
     sheet_canvas = np.zeros((rows * thumb_h, cols * thumb_w, 3), dtype=np.uint8)
     for i, th in enumerate(thumbs):
         r = i // cols
@@ -1737,30 +1869,26 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
     cv2.imwrite(contact_sheet_path, sheet_canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
     # Check whether timeline intentionally uses black frames (dip_to_black / fade_in_sec / fade_out_sec)
-    intentional_black_windows = []
+    time_windows = []
     if isinstance(timeline_cfg, dict):
         fi_sec = float(timeline_cfg.get("fade_in_sec", 0.0) or 0.0)
         fo_sec = float(timeline_cfg.get("fade_out_sec", 0.0) or 0.0)
         vid_dur = total_frames / float(max(fps, 1.0))
         if fi_sec > 0:
-            intentional_black_windows.append((0.0, fi_sec + 0.15))
+            time_windows.append((0.0, fi_sec + 0.15))
         if fo_sec > 0:
-            intentional_black_windows.append((max(0.0, vid_dur - fo_sec - 0.15), vid_dur + 0.5))
-        if any(
-            isinstance(c.get("transition_to_next"), dict)
-            and str(c["transition_to_next"].get("type", "")).lower() == "dip_to_black"
-            for c in (timeline_cfg.get("clips") or [])
-        ):
-            # Allow brief intentional dip-to-black frames anywhere in timeline (still flags long >0.8s blackouts)
-            intentional_black_windows.append(("dip_to_black", 0.8))
+            time_windows.append((max(0.0, vid_dur - fo_sec - 0.15), vid_dur + 0.5))
+        _, trans_map, _ = compute_timeline_spans(timeline_cfg)
+        for tr_ev in trans_map:
+            if str(tr_ev.get("type", "")).lower() == "dip_to_black":
+                t0 = float(tr_ev.get("at_sec", 0.0))
+                td = float(tr_ev.get("duration_sec", 0.60))
+                time_windows.append((max(0.0, t0 - 0.15), t0 + td + 0.15))
 
     unexpected_black_frames = []
-    has_dip = any(w[0] == "dip_to_black" for w in intentional_black_windows)
-    time_windows = [w for w in intentional_black_windows if w[0] != "dip_to_black"]
     for bf in black_frames:
         ts = bf["time_sec"]
-        in_fade = any(a <= ts <= b for a, b in time_windows)
-        if not in_fade and not has_dip:
+        if not any(a <= ts <= b for a, b in time_windows):
             unexpected_black_frames.append(bf)
 
     audio_qc = {"integrated_lufs": None, "true_peak_dbtp": None, "audio_clipped": False}
@@ -1785,13 +1913,7 @@ def run_validation(video_path, timeline_cfg=None, output_json_path=None):
             f"Detected audio clipping (true peak {audio_qc['true_peak_dbtp']} dBTP > -0.1 dBTP). Enable loudnorm=true or reduce audio gain."
         )
     if not recommendations:
-        recommendations.append("All automated signal checks passed. Inspect the contact sheet visually via view_file to verify subject framing and transition aesthetics.")
-
-    try:
-        import rembg as _rembg_chk  # noqa: F401
-        has_rembg = True
-    except Exception:
-        has_rembg = False
+        recommendations.append("All automated signal checks passed. Inspect the contact sheet visually via read_file to verify subject framing and transition aesthetics.")
 
     report = {
         "passed": len(unexpected_black_frames) == 0 and total_frames > 0,
@@ -1921,7 +2043,16 @@ def cmd_inspect_window(args):
     print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
-def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps, global_stabilize=None, global_motion_blur=None):
+def _estimate_clip_info(
+    clip_cfg,
+    target_w,
+    target_h,
+    target_fps,
+    global_stabilize=None,
+    global_motion_blur=None,
+    global_auto_reframe=None,
+    quality_tier="hq",
+):
     """Lightweight pre-pass returning (meta, est_total_frames, norm_path_or_none) without rendering or FFmpeg normalization."""
     path = clip_cfg["path"]
     meta = inspect_media(path, detect_focus=False)
@@ -1939,6 +2070,7 @@ def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps, global_stabili
     focus_xy = clip_cfg.get("focus_xy", None)
     clip_stabilize = parse_stabilize_config(clip_cfg.get("stabilize", global_stabilize))
     clip_motion_blur = parse_motion_blur_config(clip_cfg.get("motion_blur", global_motion_blur))
+    clip_auto_reframe = parse_auto_reframe_config(clip_cfg.get("auto_reframe", global_auto_reframe))
     mtime = int(os.path.getmtime(path))
     native_fps = max(int(round(float(meta.get("fps") or target_fps))), int(target_fps))
     norm_fps = native_fps if speed_ramp_cfg else target_fps
@@ -1958,6 +2090,8 @@ def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps, global_stabili
         ffmpeg_crop_scale=ffmpeg_crop_scale,
         stabilize=clip_stabilize,
         motion_blur=clip_motion_blur,
+        auto_reframe=clip_auto_reframe,
+        quality_tier=quality_tier,
     )
     if os.path.exists(norm_path):
         cap_probe = cv2.VideoCapture(norm_path)
@@ -1974,17 +2108,20 @@ def _estimate_clip_info(clip_cfg, target_w, target_h, target_fps, global_stabili
 
 def cmd_render(args):
     """Renders a complete multi-clip / multi-photo timeline JSON (or fast slice via --around/--window)
-    into a final MP4 video with DirectML GPU segmentation, SIMD blending, color grading, animated titles,
-    Romanian subtitles (manual or Whisper auto-transcribed), native multi-video
-    audio crossfading + studio transition SFX, -14 LUFS loudness normalization,
-    beat-sync support, and AMD AMF hardware encoding (with libx264 fallback)."""
+    into a final MP4 video with SIMD blending, color grading, animated titles, Romanian subtitles,
+    native multi-video audio crossfading, -14 LUFS loudness normalization, beat-sync support,
+    and cross-platform hardware preview / libx264 master encoding."""
     t_wall_start = time.perf_counter()
     t_cpu_start = time.process_time()
-    npu_state = {"npu_detected": False, "status": "lazy_skipped_for_video"}
     _emit_progress("init", 3, "Initializing studio pipeline...")
 
     with open(args.timeline, "r", encoding="utf-8-sig") as f:
         raw_tl = json.load(f)
+    pre_check = check_timeline(raw_tl, resolve_fn=resolve_timeline_presets_and_questions, strict=False)
+    if pre_check.get("errors"):
+        raise ValueError("Timeline pre-flight check failed: " + "; ".join(pre_check["errors"]))
+    for w_msg in (pre_check.get("warnings") or []):
+        print(f"  [check-warn] {w_msg}", file=sys.stderr, flush=True)
     tl = resolve_timeline_presets_and_questions(raw_tl)
 
     if not getattr(args, "output", None):
@@ -2127,6 +2264,8 @@ def cmd_render(args):
                 clip_cfg, target_w, target_h, target_fps,
                 global_stabilize=global_stabilize,
                 global_motion_blur=global_motion_blur,
+                global_auto_reframe=global_auto_reframe,
+                quality_tier=("hw" if encoder in ("h264_amf", "h264_videotoolbox") else "hq"),
             )
             est_start = max(0, cursor_frames - overlap_in)
             est_end = est_start + est_frames
@@ -2153,6 +2292,8 @@ def cmd_render(args):
                 clip_cfg, target_w, target_h, target_fps,
                 global_stabilize=global_stabilize,
                 global_motion_blur=global_motion_blur,
+                global_auto_reframe=global_auto_reframe,
+                quality_tier=("hw" if encoder in ("h264_amf", "h264_videotoolbox") else "hq"),
             )
             frame_gen = None
 
@@ -2256,6 +2397,13 @@ def cmd_render(args):
         cursor_frames = clip_start_frame + total_c_frames
         prev_overlap_frames = overlap_out
 
+    if auto_subs_ro:
+        try:
+            from audio_engine import unload_whisper_models
+            unload_whisper_models()
+        except Exception:
+            pass
+
     if is_slice:
         win_end_frame = min(win_end_frame, max(total_expected_frames, 2))
         if win_start_frame >= win_end_frame:
@@ -2271,10 +2419,10 @@ def cmd_render(args):
     has_music = bool(audio_cfg and isinstance(audio_cfg, dict) and audio_cfg.get("path") and os.path.exists(audio_cfg.get("path", "")))
     has_sfx_events = bool(tl.get("sfx_events"))
     needs_audio_mux = has_music or bool(clip_audio_segments) or has_sfx_events or (enable_sfx and len(clips) > 1)
-    video_target_path = args.output if not needs_audio_mux else args.output + ".video_only.mp4"
 
     transition_log = []
     with tempfile.TemporaryDirectory(prefix="vstudio_") as temp_dir:
+        video_target_path = args.output if not needs_audio_mux else os.path.join(temp_dir, "video_only.mp4")
         pipe = FFmpegFramePipe(
             video_target_path,
             target_w,
@@ -2408,7 +2556,7 @@ def cmd_render(args):
                     abs_frame_idx = pc["clip_start_frame"] + expected_in
 
                 head_buf = []
-                rolling_tail = []
+                rolling_tail = deque()
                 local_i = 0
 
                 for frame in frame_iter:
@@ -2421,41 +2569,43 @@ def cmd_render(args):
                         head_buf.append(frame)
                         if len(head_buf) == overlap_in:
                             t_start_sec = round(abs_frame_idx / float(target_fps), 3)
-                            blended = render_transition_frames(prev_tail, head_buf, trans_type=prev_trans_type)
-                            for bf in blended:
+                            n_blended = 0
+                            for bf in render_transition_frames(prev_tail, head_buf, trans_type=prev_trans_type):
                                 _write_frame(bf)
+                                n_blended += 1
                             transition_log.append({
                                 "from_clip": idx - 1,
                                 "to_clip": idx,
                                 "type": prev_trans_type,
                                 "start_sec": t_start_sec,
-                                "duration_sec": round(len(blended) / float(target_fps), 3),
-                                "frames": len(blended),
+                                "duration_sec": round(n_blended / float(target_fps), 3),
+                                "frames": n_blended,
                             })
                         continue
 
                     if overlap_out > 0:
                         rolling_tail.append(frame)
                         if len(rolling_tail) > overlap_out:
-                            _write_frame(rolling_tail.pop(0))
+                            _write_frame(rolling_tail.popleft())
                     else:
                         _write_frame(frame)
 
                 if len(head_buf) < overlap_in and len(head_buf) > 0:
                     t_start_sec = round(abs_frame_idx / float(target_fps), 3)
-                    blended = render_transition_frames(prev_tail[:len(head_buf)], head_buf, trans_type=prev_trans_type)
-                    for bf in blended:
+                    n_blended = 0
+                    for bf in render_transition_frames(prev_tail[:len(head_buf)], head_buf, trans_type=prev_trans_type):
                         _write_frame(bf)
+                        n_blended += 1
                     transition_log.append({
                         "from_clip": idx - 1,
                         "to_clip": idx,
                         "type": prev_trans_type,
                         "start_sec": t_start_sec,
-                        "duration_sec": round(len(blended) / float(target_fps), 3),
-                        "frames": len(blended),
+                        "duration_sec": round(n_blended / float(target_fps), 3),
+                        "frames": n_blended,
                     })
 
-                prev_tail = rolling_tail
+                prev_tail = list(rolling_tail)
                 prev_trans_type = trans_out_type
                 if is_slice and abs_frame_idx >= win_end_frame and len(prev_tail) == 0:
                     break
@@ -2463,11 +2613,20 @@ def cmd_render(args):
             for f in prev_tail:
                 _write_frame(f)
         finally:
+            for pc in prepared_clips:
+                fg = pc.get("frame_gen")
+                if fg is not None:
+                    try:
+                        fg.close()
+                    except Exception:
+                        pass
             below_sub_broll.close_all()
             above_sub_broll.close_all()
             pipe.close()
 
         total_dur = round(pipe.frame_count / float(target_fps), 3)
+        if total_dur <= 0.0:
+            raise RuntimeError("Render produced 0 video frames. Check clip start_sec/duration_sec or --around window.")
         slice_start_sec = round((win_start_frame or 0) / float(target_fps), 3)
         slice_end_sec = round(slice_start_sec + total_dur, 3)
 
@@ -2646,11 +2805,27 @@ def compute_timeline_spans(timeline):
     clip_map = []
     trans_map = []
     for idx, c in enumerate(clips):
-        dur = float(c.get("duration_sec", 2.0))
-        tr = c.get("transition_to_next") or {}
+        speed = max(float(c.get("speed", 1.0) or 1.0), 0.1)
+        raw_dur = c.get("duration_sec", None)
+        if raw_dur is not None:
+            src_dur = float(raw_dur)
+        elif c.get("path") and os.path.exists(str(c["path"])):
+            c_meta = inspect_media(str(c["path"]), detect_focus=False)
+            src_dur = max(float(c_meta.get("duration_sec", 2.0)) - float(c.get("start_sec", 0.0) or 0.0), 0.2)
+        else:
+            src_dur = 2.0
+        dur = src_dur / speed
+        tr = c.get("transition_to_next")
         if isinstance(tr, str):
-            tr = {"type": tr, "duration_sec": 0.45}
-        ov_out = float(tr.get("duration_sec", 0.45)) if idx < len(clips) - 1 else 0.0
+            tr = {"type": tr}
+        elif not isinstance(tr, dict):
+            tr = {}
+        raw_t_type = str(tr.get("type", "none") or "none").strip().lower()
+        if raw_t_type in ("none", "cut", "hard_cut", "") or idx >= len(clips) - 1:
+            ov_out = 0.0
+        else:
+            def_d = 0.60 if raw_t_type == "dip_to_black" else (0.65 if raw_t_type in ("bw_fade", "bw_dissolve") else (0.30 if raw_t_type.startswith("whip_pan") else 0.50))
+            ov_out = max(0.0, float(tr.get("duration_sec", def_d)))
         ov_out = min(ov_out, max(dur * 0.45, 0.1), max(dur - prev_ov - 0.1, 0.0)) if ov_out > 0 else 0.0
         start_s = round(max(0.0, cursor - prev_ov), 2)
         end_s = round(start_s + dur, 2)
@@ -2799,8 +2974,19 @@ def cmd_patch_at(args):
         title_subtitle=getattr(args, "title_subtitle", None),
     )
 
-    with open(tl_path, "w", encoding="utf-8") as f:
-        json.dump(res["timeline"], f, indent=2, ensure_ascii=False)
+    tl_dir = os.path.dirname(tl_path) or "."
+    fd, tmp_p = tempfile.mkstemp(prefix=".tl_patch_", suffix=".tmp", dir=tl_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(res["timeline"], f, indent=2, ensure_ascii=False)
+        os.replace(tmp_p, tl_path)
+    except Exception:
+        if os.path.exists(tmp_p):
+            try:
+                os.remove(tmp_p)
+            except OSError:
+                pass
+        raise
 
     slice_out = getattr(args, "render_slice", None)
     if slice_out:
@@ -2822,7 +3008,12 @@ def cmd_patch_at(args):
 
 def cmd_validate(args):
     """Standalone validation command for any rendered MP4 video."""
-    report = run_validation(args.video, output_json_path=args.output)
+    out_json = getattr(args, "output", None)
+    if not out_json:
+        stem = os.path.splitext(os.path.basename(os.path.abspath(args.video)))[0] or "video"
+        os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
+        out_json = os.path.join(QC_SCRATCH_DIR, f"{stem}_validation.json")
+    report = run_validation(args.video, output_json_path=out_json)
     print(json.dumps(report, indent=2))
 
 
@@ -3041,79 +3232,70 @@ def cmd_mask_preview(args):
         target_w = max((target_w // 4) * 2, 360)
         target_h = max((target_h // 4) * 2, 360)
 
-    def _grab_frame(src_path, at_sec, fit_mode, focus_xy, crop_scale):
-        tmp_path = compute_norm_cache_path(
-            path=src_path,
-            mtime=int(os.path.getmtime(src_path)),
-            start_sec=at_sec,
-            duration_sec=0.25,
-            norm_speed=1.0,
-            target_w=target_w,
-            target_h=target_h,
-            norm_fps=target_fps,
-            fit_mode=fit_mode,
-            focus_xy=focus_xy,
-            ffmpeg_crop_scale=crop_scale,
-        )
-        normalize_video_clip(
-            src_path,
-            tmp_path,
-            target_w=target_w,
-            target_h=target_h,
-            target_fps=target_fps,
-            start_sec=at_sec,
-            duration_sec=0.25,
-            fit_mode=fit_mode,
-            focus_xy=focus_xy,
-            encoder=resolve_video_encoder(PREFERRED_HW_ENCODER),
-            crop_scale=crop_scale,
-        )
-        cap = cv2.VideoCapture(tmp_path)
-        ok, frm = cap.read()
-        cap.release()
-        if not ok or frm is None:
-            raise RuntimeError(f"Failed to grab preview frame from {src_path} at {at_sec}s")
-        return frm
+    with tempfile.TemporaryDirectory(prefix="vstudio_maskprev_") as mp_tmp_dir:
+        def _grab_frame(src_path, at_sec, fit_mode, focus_xy, crop_scale, tag="base"):
+            tmp_path = os.path.join(mp_tmp_dir, f"preview_{tag}.mp4")
+            normalize_video_clip(
+                src_path,
+                tmp_path,
+                target_w=target_w,
+                target_h=target_h,
+                target_fps=target_fps,
+                start_sec=at_sec,
+                duration_sec=0.25,
+                fit_mode=fit_mode,
+                focus_xy=focus_xy,
+                encoder=resolve_video_encoder(PREFERRED_HW_ENCODER),
+                crop_scale=crop_scale,
+            )
+            cap = cv2.VideoCapture(tmp_path)
+            ok, frm = cap.read()
+            cap.release()
+            if not ok or frm is None:
+                raise RuntimeError(f"Failed to grab preview frame from {src_path} at {at_sec}s")
+            return frm
 
-    at_offset = max(0.0, float(args.at or 0.0))
-    base_fit = clip_cfg.get("fit_mode", "smart_crop")
-    base_focus = clip_cfg.get("focus_xy", None)
-    base_crop = float(clip_cfg.get("crop_scale", 1.0) or 1.0)
-    base_frame = _grab_frame(
-        clip_cfg["path"],
-        float(clip_cfg.get("start_sec", 0.0)) + at_offset,
-        base_fit,
-        base_focus,
-        base_crop,
-    )
+        at_offset = max(0.0, float(args.at or 0.0))
+        base_fit = clip_cfg.get("fit_mode", "smart_crop")
+        base_focus = clip_cfg.get("focus_xy", None)
+        base_crop = float(clip_cfg.get("crop_scale", 1.0) or 1.0)
+        base_frame = _grab_frame(
+            clip_cfg["path"],
+            float(clip_cfg.get("start_sec", 0.0)) + at_offset,
+            base_fit,
+            base_focus,
+            base_crop,
+            tag="base",
+        )
 
-    palette = [(60, 255, 140), (80, 210, 255), (255, 140, 80), (240, 100, 255)]
-    comp = base_frame.copy()
-    compiled_list = []
-    for l_i, lyr in enumerate(raw_layers):
-        l_path = lyr.get("path", clip_cfg["path"])
-        l_frame = _grab_frame(
-            l_path,
-            float(lyr.get("start_sec", 0.0)) + at_offset,
-            lyr.get("fit_mode", base_fit),
-            lyr.get("focus_xy", base_focus),
-            float(lyr.get("crop_scale", base_crop) or base_crop),
-        )
-        cm = CompiledLayerMask(
-            target_w,
-            target_h,
-            lyr.get("mask"),
-            flip_x=bool(lyr.get("flip_x", False)),
-            x_offset_pct=float(lyr.get("x_offset_pct", 0.0) or 0.0),
-            y_offset_pct=float(lyr.get("y_offset_pct", 0.0) or 0.0),
-        )
-        cm.composite_onto(
-            comp,
-            l_frame,
-            auto_align=bool(lyr.get("auto_align", False)),
-            match_exposure=bool(lyr.get("match_exposure", False)),
-        )
-        compiled_list.append((l_i + 1, cm))
+        palette = [(60, 255, 140), (80, 210, 255), (255, 140, 80), (240, 100, 255)]
+        comp = base_frame.copy()
+        compiled_list = []
+        for l_i, lyr in enumerate(raw_layers):
+            l_path = lyr.get("path", clip_cfg["path"])
+            l_frame = _grab_frame(
+                l_path,
+                float(lyr.get("start_sec", 0.0)) + at_offset,
+                lyr.get("fit_mode", base_fit),
+                lyr.get("focus_xy", base_focus),
+                float(lyr.get("crop_scale", base_crop) or base_crop),
+                tag=f"layer_{l_i}",
+            )
+            cm = CompiledLayerMask(
+                target_w,
+                target_h,
+                lyr.get("mask"),
+                flip_x=bool(lyr.get("flip_x", False)),
+                x_offset_pct=float(lyr.get("x_offset_pct", 0.0) or 0.0),
+                y_offset_pct=float(lyr.get("y_offset_pct", 0.0) or 0.0),
+            )
+            cm.composite_onto(
+                comp,
+                l_frame,
+                auto_align=bool(lyr.get("auto_align", False)),
+                match_exposure=bool(lyr.get("match_exposure", False)),
+            )
+            compiled_list.append((l_i + 1, cm))
 
     annotated = comp.copy()
     for l_num, cm in compiled_list:
@@ -3182,8 +3364,8 @@ def cmd_match_look(args):
         if len(parts) != 2:
             raise ValueError(f"--focus-xy must be 'x,y' (got {args.focus_xy!r})")
         fx, fy = parts[0], parts[1]
-    out_cube = args.output or os.path.join(MODELS_DIR, "luts", "golden_look.cube")
-    compare_jpg = args.compare_jpg or os.path.join(EXPORTS_DIR, os.path.splitext(os.path.basename(out_cube))[0] + "_compare.jpg")
+    out_cube = args.output or os.path.join(MODEL_CACHE_DIR, "luts", "golden_look.cube")
+    compare_jpg = args.compare_jpg or os.path.join(QC_SCRATCH_DIR, os.path.splitext(os.path.basename(out_cube))[0] + "_compare.jpg")
     res = build_golden_look(
         source_path=args.source,
         reference_path=args.reference,
@@ -3201,7 +3383,7 @@ def cmd_match_look(args):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="video_studio_cli",
-        description="Universal Local AI Video Studio CLI (AMD Ryzen AI 7 350 + Radeon 860M + XDNA 2 NPU)",
+        description=f"Universal Local AI Video Studio CLI ({PLATFORM_NAME} | {HW_ENCODER_LABEL})",
     )
     sub = p.add_subparsers(dest="command", required=True)
 
@@ -3239,7 +3421,7 @@ def build_parser():
     p_dr = sub.add_parser("draft", help="Auto-generate a ready-to-render rough-cut timeline JSON locally (cuts silences, alternates 4K crops, remaps subtitles)")
     p_dr.add_argument("--input", "-i", default=None, help="Input video file (.MP4/.MOV)")
     p_dr.add_argument("--analysis", "-a", default=None, help="Existing `analyze` JSON (instant, skips re-running Whisper/FFmpeg)")
-    p_dr.add_argument("--preset", "-p", default="alexandra_reel", help="Studio preset name (default 'alexandra_reel', or 'none')")
+    p_dr.add_argument("--preset", "-p", default="alexandra_golden_slate", help="Studio preset name (default 'alexandra_golden_slate', or 'none')")
     p_dr.add_argument("--output", "-o", default=None, help="Output timeline JSON path (default projects/<stem>_draft.json)")
     p_dr.add_argument("--no-auto-cut", action="store_true", help="Keep full source duration without auto-cutting silences")
     p_dr.add_argument("--no-alternate-crops", action="store_true", help="Keep crop_scale=1.0 on all clips")
@@ -3454,7 +3636,7 @@ def build_parser():
     # validate
     p_val = sub.add_parser("validate", help="Generate visual contact sheet & quality report for a rendered video")
     p_val.add_argument("--video", "-v", required=True, help="Path to rendered .mp4 file")
-    p_val.add_argument("--output", "-o", required=True, help="Path to validation report .json")
+    p_val.add_argument("--output", "-o", default=None, help="Optional path to validation report .json (defaults to exports/)")
     p_val.set_defaults(func=cmd_validate)
 
     # inspect-window
@@ -3474,7 +3656,7 @@ def build_parser():
     p_pa.add_argument("--transition-duration", type=float, default=None, help="New transition duration in seconds")
     p_pa.add_argument("--subtitle", default=None, help="New Romanian subtitle text for the cue/clip at --at")
     p_pa.add_argument("--effect", default=None, help="New motion effect for the clip at --at")
-    p_pa.add_argument("--fit-mode", default=None, choices=["smart_crop", "blur_pad", "editorial_card", "contain"], help="New fit mode for the clip at --at")
+    p_pa.add_argument("--fit-mode", default=None, choices=["smart_crop", "blur_pad", "contain"], help="New fit mode for the clip at --at")
     p_pa.add_argument("--clip-duration", type=float, default=None, help="New duration in seconds for the clip at --at")
     p_pa.add_argument("--title", default=None, help="New title overlay text for the clip at --at")
     p_pa.add_argument("--title-subtitle", default=None, help="New title overlay subtitle for the clip at --at")

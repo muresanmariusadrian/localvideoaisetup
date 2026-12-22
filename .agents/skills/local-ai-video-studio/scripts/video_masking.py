@@ -608,47 +608,62 @@ def extract_ai_subject_matte_video(
             cap_in.release()
             return matte_path
 
-    # Read frames at inference resolution (memory-light, ~1.5 MB/frame at 960x540)
-    iw = min(int(infer_width), w)
-    ih = max(2, int(round(h * iw / float(w))) // 2 * 2)
+    # Cap max(iw, ih) <= infer_width so 9:16 portrait Reels never decode at 960x1706
+    scale_inf = min(1.0, float(infer_width) / float(max(w, h, 1)))
+    iw = max(2, int(round(w * scale_inf)) // 2 * 2)
+    ih = max(2, int(round(h * scale_inf)) // 2 * 2)
 
-    frames_small = []
+    # Pass 1 (O(1)-RAM streaming): identify active frames & motion x-bands vs frame 0
+    active_flags = []
+    motion_xbands = []
+    changed_ratios = []
+    ref_g = None
+    bg_lab = None
+    min_px = int(round(iw * ih * float(empty_min_area_pct)))
+    x_margin = max(int(round(iw * 0.16)), 96)
+
     while True:
         ok, frm = cap_in.read()
         if not ok:
             break
         if frm.shape[1] != iw or frm.shape[0] != ih:
             frm = cv2.resize(frm, (iw, ih), interpolation=cv2.INTER_AREA)
-        frames_small.append(frm)
-    cap_in.release()
-
-    n_frames = len(frames_small)
-    if n_frames == 0:
-        raise RuntimeError(f"No frames decoded from {src_video_path}")
-
-    # Identify active (non-empty) frames using fast empty-plate diff vs frame 0
-    active_flags = [True] * n_frames
-    motion_xbands = [None] * n_frames
-    changed_ratios = [1.0] * n_frames
-    bg_lab = None
-    if empty_diff_thresh > 0 and n_frames >= 3:
-        ref_g = cv2.GaussianBlur(cv2.cvtColor(frames_small[0], cv2.COLOR_BGR2GRAY), (9, 9), 0)
-        bg_lab = cv2.cvtColor(frames_small[0], cv2.COLOR_BGR2LAB).astype(np.float32)
-        min_px = int(round(iw * ih * float(empty_min_area_pct)))
-        x_margin = max(int(round(iw * 0.16)), 96)
-        for i, fr in enumerate(frames_small):
-            cur_g = cv2.GaussianBlur(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY), (9, 9), 0)
+        if ref_g is None:
+            ref_g = cv2.GaussianBlur(cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY), (9, 9), 0)
+            bg_lab = cv2.cvtColor(frm, cv2.COLOR_BGR2LAB).astype(np.float32)
+        if empty_diff_thresh > 0:
+            cur_g = cv2.GaussianBlur(cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY), (9, 9), 0)
             diff = cv2.absdiff(cur_g, ref_g)
             mask_chg = diff > empty_diff_thresh
             changed = int(np.sum(mask_chg))
-            changed_ratios[i] = float(changed) / float(max(iw * ih, 1))
-            active_flags[i] = (changed >= min_px)
-            if active_flags[i]:
+            changed_ratios.append(float(changed) / float(max(iw * ih, 1)))
+            is_act = (changed >= min_px)
+            active_flags.append(is_act)
+            if is_act:
                 xs = np.where(np.any(mask_chg, axis=0))[0]
                 if len(xs) > 0:
                     x0 = max(0, int(xs.min()) - x_margin)
                     x1 = min(iw, int(xs.max()) + 1 + x_margin)
-                    motion_xbands[i] = (x0, x1)
+                    motion_xbands.append((x0, x1))
+                else:
+                    motion_xbands.append(None)
+            else:
+                motion_xbands.append(None)
+        else:
+            changed_ratios.append(1.0)
+            active_flags.append(True)
+            motion_xbands.append(None)
+    cap_in.release()
+
+    n_frames = len(active_flags)
+    if n_frames == 0:
+        raise RuntimeError(f"No frames decoded from {src_video_path}")
+
+    if empty_diff_thresh > 0 and n_frames < 3:
+        active_flags = [True] * n_frames
+        changed_ratios = [1.0] * n_frames
+        motion_xbands = [None] * n_frames
+    elif empty_diff_thresh > 0:
         # Dilate active window by 2 frames on each side so entries/exits are never clipped
         dilated = list(active_flags)
         for i in range(n_frames):
@@ -659,28 +674,60 @@ def extract_ai_subject_matte_video(
                         motion_xbands[j] = motion_xbands[i]
         active_flags = dilated
 
-    active_indices = [i for i, fl in enumerate(active_flags) if fl]
-    n_active = len(active_indices)
+    n_active = sum(1 for fl in active_flags if fl)
     if progress_cb:
         progress_cb(f"AI matting ({model_name}): {n_active}/{n_frames} active frames...")
 
-    mattes = [np.zeros((ih, iw), dtype=np.uint8) for _ in range(n_frames)]
+    sess = None
+    remove_fn = None
     if n_active > 0:
+        from studio_platform import MODEL_CACHE_DIR
+        os.environ.setdefault("U2NET_HOME", os.path.join(MODEL_CACHE_DIR, "rembg"))
         try:
-            from rembg import remove, new_session
+            from rembg import remove as remove_fn, new_session
         except ImportError as exc:
             raise RuntimeError(
                 "AI subject matting requires 'rembg' (`pip install rembg onnxruntime`)."
             ) from exc
-
-        k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
         sess = new_session(model_name)
-        for k, idx in enumerate(active_indices):
+
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    empty_bgr = np.zeros((ih, iw, 3), dtype=np.uint8)
+
+    # Pass 2 (O(1)-RAM streaming): decode 1 frame -> infer matte if active -> write immediately
+    tmp_matte = matte_path + ".tmp.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(tmp_matte, fourcc, float(fps), (iw, ih), True)
+    if not writer.isOpened():
+        raise RuntimeError(f"Failed to open VideoWriter for matte cache: {tmp_matte}")
+
+    cap_in2 = cv2.VideoCapture(src_video_path)
+    if not cap_in2.isOpened():
+        writer.release()
+        if os.path.exists(tmp_matte):
+            try:
+                os.remove(tmp_matte)
+            except OSError:
+                pass
+        raise RuntimeError(f"Cannot reopen video for AI matting pass 2: {src_video_path}")
+    done_active = 0
+    try:
+        for idx in range(n_frames):
+            ok, frm = cap_in2.read()
+            if not ok or frm is None:
+                writer.write(empty_bgr)
+                continue
+            if not active_flags[idx]:
+                writer.write(empty_bgr)
+                continue
+            if frm.shape[1] != iw or frm.shape[0] != ih:
+                frm = cv2.resize(frm, (iw, ih), interpolation=cv2.INTER_AREA)
+
             # On edge entry/exit frames (<4.5% frame changed), use Lab empty-plate difference
-            # so single-image salience models never hallucinate the static sofa/background.
+            # so single-image salience models never hallucinate the static background.
             if bg_lab is not None and changed_ratios[idx] < 0.045:
-                flab = cv2.cvtColor(frames_small[idx], cv2.COLOR_BGR2LAB).astype(np.float32)
+                flab = cv2.cvtColor(frm, cv2.COLOR_BGR2LAB).astype(np.float32)
                 d = np.sqrt(
                     (flab[:, :, 0] - bg_lab[:, :, 0]) ** 2
                     + 2.0 * (flab[:, :, 1] - bg_lab[:, :, 1]) ** 2
@@ -699,48 +746,42 @@ def extract_ai_subject_matte_video(
                     touches_lr = (x_c <= 6) or (x_c + w_c >= iw - 6)
                     if area >= 220 and (touches_lr or area >= 1500):
                         clean[labels == c] = 255
-                # If touching left edge (exit), fill dark pants directly under detected upper torso
-                ys_l, xs_l = np.where(clean[:int(ih * 0.55), :int(iw * 0.25)] > 128)
-                if len(xs_l) > 0:
-                    x_back = int(np.percentile(xs_l, 95))
-                    clean[int(ih * 0.48):, :max(1, x_back - 3)] = 255
-                mattes[idx] = cv2.GaussianBlur(clean, (5, 5), 0)
-                continue
+                m_u8 = cv2.GaussianBlur(clean, (5, 5), 0)
+            else:
+                rgb = cv2.cvtColor(frm, cv2.COLOR_BGR2RGB)
+                m_u8 = remove_fn(rgb, session=sess, only_mask=True)
+                if m_u8.ndim == 3:
+                    m_u8 = m_u8[:, :, 0]
+                if m_u8.shape[1] != iw or m_u8.shape[0] != ih:
+                    m_u8 = cv2.resize(m_u8, (iw, ih), interpolation=cv2.INTER_LINEAR)
+                xb = motion_xbands[idx]
+                if xb is not None:
+                    m_u8 = m_u8.copy()
+                    x0, x1 = xb
+                    if x0 > 0:
+                        m_u8[:, :x0] = 0
+                    if x1 < iw:
+                        m_u8[:, x1:] = 0
 
-            rgb = cv2.cvtColor(frames_small[idx], cv2.COLOR_BGR2RGB)
-            m_u8 = remove(rgb, session=sess, only_mask=True)
-            if m_u8.ndim == 3:
-                m_u8 = m_u8[:, :, 0]
-            if m_u8.shape[1] != iw or m_u8.shape[0] != ih:
-                m_u8 = cv2.resize(m_u8, (iw, ih), interpolation=cv2.INTER_LINEAR)
-            # Suppress static-background hallucinations (e.g. empty sofa when only a hand enters)
-            xb = motion_xbands[idx]
-            if xb is not None:
-                m_u8 = m_u8.copy()
-                x0, x1 = xb
-                if x0 > 0:
-                    m_u8[:, :x0] = 0
-                if x1 < iw:
-                    m_u8[:, x1:] = 0
-            mattes[idx] = m_u8
-            if progress_cb and ((k + 1) % 10 == 0 or (k + 1) == n_active):
-                progress_cb(f"AI matting ({model_name}): {k + 1}/{n_active} frames")
-
-    tmp_matte = matte_path + ".tmp.mp4"
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(tmp_matte, fourcc, float(fps), (iw, ih), True)
-    if not writer.isOpened():
-        raise RuntimeError(f"Failed to open VideoWriter for matte cache: {tmp_matte}")
-    for m_u8 in mattes:
-        writer.write(cv2.cvtColor(m_u8, cv2.COLOR_GRAY2BGR))
+            writer.write(cv2.cvtColor(m_u8, cv2.COLOR_GRAY2BGR))
+            done_active += 1
+            if progress_cb and (done_active % 10 == 0 or done_active == n_active):
+                progress_cb(f"AI matting ({model_name}): {done_active}/{n_active} frames")
+    except Exception:
+        writer.release()
+        cap_in2.release()
+        if os.path.exists(tmp_matte):
+            try:
+                os.remove(tmp_matte)
+            except OSError:
+                pass
+        raise
+    finally:
+        cap_in2.release()
+        if sess is not None:
+            del sess
+            import gc
+            gc.collect()
     writer.release()
     os.replace(tmp_matte, matte_path)
     return matte_path
-
-
-def layers_cache_tag(layers_cfg):
-    """Deterministic short hash for a clip's layers[] list (for cache keys if needed)."""
-    if not layers_cfg:
-        return "nolayers"
-    payload = json.dumps(layers_cfg, sort_keys=True, default=str)
-    return "lyr_" + hashlib.md5(payload.encode("utf-8")).hexdigest()[:10]

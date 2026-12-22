@@ -22,13 +22,13 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
    ```bash
    # Windows: .\studio.cmd   |   macOS: ./studio
    ./studio analyze --input "<path_to_clip_or_folder>" --visual --output "projects/c0023_analysis.json"
-   ./studio draft --analysis "projects/c0023_analysis.json" --preset alexandra_reel --output "projects/c0023_draft.json"
+   ./studio draft --analysis "projects/c0023_analysis.json" --preset alexandra_golden_slate --output "projects/c0023_draft.json"
    ```
    - `analyze` runs `inspect` + FFmpeg `silencedetect` + Romanian Whisper auto-chunked to **1-line, max 4-word cues** in one command (use `--no-transcribe` for silent B-roll). Add `--visual` for a low-RAM keyframe contact sheet + `recommended_focus_xy` + `best_cover_timestamps` + exposure/motion hints; pass a **folder** path (`--no-transcribe --visual`) to index an entire shoot into one visual sheet + compact clip table with `tone`/`brightness`/`motion` tags.
    - `draft` runs 100% locally in <2ms to auto-cut dead air/pauses, alternate lossless 4K `crop_scale` (`1.0 → 1.16 → 1.28`), flag/drop retakes (`--drop-retakes`) and blooper chatter (`--drop-bloopers`), and ripple-remap all subtitle timestamps into a ready-to-render `projects/<name>.json`.
 
 2. **Write Minimal Preset-Based Timeline JSON** → `projects/<name>.json` (see [references/timeline_schema.md](references/timeline_schema.md)):
-   - Start with `"preset": "alexandra_reel"` or `"preset": "sony_cinema_reel"` (inherits resolution, 25fps, tone, subtitle style, and question styling).
+   - Start with `"preset": "alexandra_golden_slate"` or `"preset": "sony_cinema_reel"` (inherits resolution, 25fps, tone, subtitle style, and question styling).
    - Cut unwanted parts by splitting one source into `clips[]` (`start_sec` + `duration_sec`), alternating lossless 4K `crop_scale` (`1.0` Wide → `1.16` Centered → `1.28` Medium → `1.40` Close-Up) to avoid jump cuts.
    - Add on-screen interviewer questions with a single `"questions": [{"start_sec": ..., "end_sec": ..., "text": "..."}]` entry — Python automatically mutes the off-camera voice, adds real Cherry MX Blue keyboard SFX, and renders the Georgia `typewriter_drop` header.
    - Tune look via `color_adjust` (`temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity`, chroma-only `denoise <= 50`, luma-only `sharpen`, `dehaze`, plus cinema look: `bloom`, `halation`, `vignette`, `film_grain`, 3D `.cube` `lut_path`/`lut_strength`, `shadow_tint`/`highlight_tint`), B&W color fades (`bw_fade_in_sec`/`bw_fade_out_sec`, `color_fades[]`, per-clip `bw_fade`, or `bw_fade` transition), and neural/studio voice polish (`voice_enhance`: `"ai_studio"` RNNoise neural denoising + studio EQ, `"voice_isolation"` for noisy rooms/streets, `"dji_studio"`, or `"subtle"` — processed strictly on the voice stem so music/SFX stay untouched).
@@ -52,7 +52,7 @@ Token-lean, laptop-first local video editing pipeline for **Sony a6700** & **iPh
 
 ## Studio Style Rules
 - **Concise LLM Output**: Keep progress updates and final replies very short (2–4 brief bullets: action taken, export path, QC result). Never dump raw JSON or verbose logs.
-- **Curated Pro Cinema Transitions Only**: Default to **Hard Cuts** (omit `transition_to_next`, ~85% of cuts) between varied 4K focal lengths. Allowed transitions: `dip_to_black` (`0.32–0.65s`), `crossfade` (`0.50–0.80s`), `luma_fade`, `light_leak`, `focus_rack` (`0.36–0.55s`), `zoom_in` (`0.40–0.55s`), `bw_fade` (`0.60–0.80s`), `whip_pan_right`/`whip_pan_left` (`0.30s` for fast B-roll only). Never use synthetic transition SFX (`enable_transition_sfx: false`).
+- **Curated Pro Cinema Transitions Only**: Default to **Hard Cuts** (omit `transition_to_next`, ~85% of cuts) between varied 4K focal lengths. Allowed transitions: `dip_to_black` (`0.32–0.65s`), `crossfade` (`0.50–0.80s`), `luma_fade`, `focus_rack` (`0.36–0.55s`), `zoom_in` (`0.40–0.55s`), `bw_fade` (`0.60–0.80s`), `whip_pan_right`/`whip_pan_left` (`0.30s` for fast B-roll only). Never use synthetic transition SFX (`enable_transition_sfx: false`).
 - **Audio & Subtitles Policy**:
   - Never synthesize procedural music or transition SFX.
   - When speech is present (DJI Mic 2): keep natural voice (`-14 LUFS`) and Romanian `clean_minimal` subtitles.

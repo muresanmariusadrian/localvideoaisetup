@@ -260,8 +260,13 @@ class _ActiveBRollStream:
         if target_idx == self._last_src_idx and self._last_fitted is not None:
             fitted = self._last_fitted
         else:
-            # Avoid expensive random seek when advancing sequentially by 1 frame
-            if target_idx != self._last_src_idx + 1:
+            # Avoid expensive GOP random seeks when advancing sequentially (e.g. 50fps B-roll on 25fps timeline)
+            delta = target_idx - self._last_src_idx
+            if self._last_src_idx >= 0 and 1 <= delta <= 12:
+                for _ in range(delta - 1):
+                    if not self._cap.grab():
+                        break
+            elif target_idx != self._last_src_idx + 1:
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
             ok, raw = self._cap.read()
             if not ok or raw is None:

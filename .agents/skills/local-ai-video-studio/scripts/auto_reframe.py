@@ -524,6 +524,7 @@ def reframe_and_normalize_clip(
     crop_scale=1.0,
     reframe_cfg=None,
     compare_side_by_side=False,
+    encoder="libx264",
 ):
     """Streaming 2-pass dynamic auto-reframe normalizer:
     Pass 1 computes the L1-smoothed face trajectory (<40 MB RAM).
@@ -569,31 +570,33 @@ def reframe_and_normalize_clip(
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     ffmpeg_exe = get_ffmpeg_exe()
 
+    from media_ingest import build_hdr_tonemap_filter, build_h264_encoder_args
     vf_parts = []
     if abs(spd - 1.0) > 1e-4:
         vf_parts.append(f"setpts=PTS/{spd:.6f}")
     vf_parts.append(f"fps={target_fps}")
+    if meta.get("is_hdr"):
+        vf_parts.append(build_hdr_tonemap_filter(meta))
     if decode_w != src_w or decode_h != src_h:
         vf_parts.append(f"scale={decode_w}:{decode_h}:flags=lanczos")
 
     dec_cmd = [
         ffmpeg_exe, "-hide_banner", "-loglevel", "error",
         "-ss", f"{start_s:.4f}",
-        "-i", input_path,
         "-t", f"{span_sec:.4f}",
+        "-i", input_path,
         "-an", "-sn", "-dn",
         "-vf", ",".join(vf_parts),
         "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
     ]
+    tmp_out = output_path + ".rf_tmp.mp4"
     enc_cmd = [
         ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-vcodec", "rawvideo",
         "-s", f"{out_w}x{out_h}", "-pix_fmt", "bgr24",
         "-r", str(target_fps), "-i", "-",
-        "-c:v", "libx264", "-crf", "16", "-preset", "fast",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-        output_path,
-    ]
+        "-vf", "scale=out_color_matrix=bt709:out_range=tv",
+    ] + build_h264_encoder_args(encoder, crf=14, amf_qp=14, vt_q=72, preset="fast") + ["-movflags", "+faststart", tmp_out]
     dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
     num_out = len(traj)
@@ -617,7 +620,7 @@ def reframe_and_normalize_clip(
                 out_frm = np.hstack([static_frm, tracked])
             else:
                 out_frm = tracked
-            enc_proc.stdin.write(out_frm.tobytes())
+            enc_proc.stdin.write(memoryview(np.ascontiguousarray(out_frm)))
             frames_written += 1
     finally:
         if dec_proc.stdout:
@@ -638,7 +641,13 @@ def reframe_and_normalize_clip(
                 pass
         enc_proc.wait()
 
-    if enc_proc.returncode != 0 or frames_written == 0:
+    if enc_proc.returncode != 0 or frames_written == 0 or not os.path.exists(tmp_out):
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
         raise RuntimeError(f"FFmpeg auto-reframe encode failed (rc={enc_proc.returncode}, frames={frames_written})")
+    os.replace(tmp_out, output_path)
 
     return {"status": "ok", "output_path": os.path.abspath(output_path), "telemetry": stats}

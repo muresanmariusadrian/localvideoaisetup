@@ -1,7 +1,7 @@
 """
 Reusable Instagram Reels Cover Photo Generator — Alexandra Brand Template
 Pattern (matched to @alexandra.maria.muresan feed):
-  - Top banner: Solid Black (#0E0E0E) rectangle tilted -3.0 deg, crisp white Segoe UI text
+  - Top banner: Solid Black (#0E0E0E) rectangle tilted +3.0 deg, crisp white Segoe UI text
   - Bottom banner: Deep Forest Green (#144D2E) rectangle, 1-2 lines crisp white Segoe UI text
   - Positioned in the Instagram 3:4 / 4:5 profile-grid safe zone (lower third, ~73% Y)
 """
@@ -9,7 +9,7 @@ import argparse
 import os
 import subprocess
 import sys
-from PIL import Image, ImageDraw, ImageFont, ImageEnhance
+from PIL import Image, ImageDraw, ImageFont, ImageEnhance, ImageOps
 
 _SCRIPTS_DIR = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".agents", "skills", "local-ai-video-studio", "scripts")
@@ -70,83 +70,106 @@ def generate_cover(
     center_y_pct=74.0,
     top_angle_deg=3.0,
     bottom_angle_deg=0.0,
+    enhance=None,
 ):
     tmp_frame = None
     ext = os.path.splitext(input_path)[1].lower()
-    if ext in (".mp4", ".mov", ".mkv"):
-        if timestamp_sec is None:
-            timestamp_sec = 0.0
-        tmp_frame = output_path + ".raw_frame.jpg"
-        ff = resolve_ffmpeg_exe()
-        subprocess.run(
-            [ff, "-y", "-ss", f"{float(timestamp_sec):.3f}", "-i", input_path, "-frames:v", "1", "-q:v", "1", tmp_frame],
-            check=True,
-            capture_output=True,
+    is_video = ext in (".mp4", ".mov", ".mkv")
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        if is_video:
+            if timestamp_sec is None:
+                timestamp_sec = 0.0
+            tmp_frame = output_path + ".raw_frame.jpg"
+            ff = resolve_ffmpeg_exe()
+            subprocess.run(
+                [ff, "-y", "-ss", f"{float(timestamp_sec):.3f}", "-i", input_path, "-frames:v", "1", "-q:v", "1", tmp_frame],
+                check=True,
+                capture_output=True,
+            )
+            with Image.open(tmp_frame) as im:
+                img = im.convert("RGBA")
+        else:
+            with Image.open(input_path) as im:
+                img = ImageOps.exif_transpose(im).convert("RGBA")
+
+        # Only apply subtle studio enhance on raw photo inputs by default (avoid double-grading already-graded MP4s)
+        do_enhance = (not is_video) if enhance is None else bool(enhance)
+        if do_enhance:
+            rgb = img.convert("RGB")
+            rgb = ImageEnhance.Brightness(rgb).enhance(1.03)
+            rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
+            rgb = ImageEnhance.Color(rgb).enhance(1.03)
+            rgb = ImageEnhance.Sharpness(rgb).enhance(1.10)
+            canvas = rgb.convert("RGBA")
+        else:
+            canvas = img
+
+        w, h = canvas.size
+        scale = min(w, h) / 1080.0
+
+        font_top = _load_font(int(round(62 * scale)), bold=False)
+        font_bot = _load_font(int(round(58 * scale)), bold=False)
+
+        pad_x_top = int(round(38 * scale))
+        pad_y_top = int(round(20 * scale))
+        pad_x_bot = int(round(42 * scale))
+        pad_y_bot = int(round(22 * scale))
+        line_gap_bot = int(round(14 * scale))
+
+        # Pillow rotate() positive angle = counter-clockwise (matches slight upward-right tilt)
+        top_patch = _render_banner_patch(
+            [top_text],
+            font=font_top,
+            bg_rgba=(14, 14, 14, 255),
+            text_rgba=(255, 255, 255, 255),
+            pad_x=pad_x_top,
+            pad_y=pad_y_top,
+            line_gap=0,
+            angle_deg=top_angle_deg,
         )
-        img = Image.open(tmp_frame).convert("RGBA")
-    else:
-        img = Image.open(input_path).convert("RGBA")
+        bot_patch = _render_banner_patch(
+            bottom_lines,
+            font=font_bot,
+            bg_rgba=(20, 77, 46, 255),  # Deep Forest Green #144D2E
+            text_rgba=(255, 255, 255, 255),
+            pad_x=pad_x_bot,
+            pad_y=pad_y_bot,
+            line_gap=line_gap_bot,
+            angle_deg=bottom_angle_deg,
+        )
 
-    # Subtle S-Cinetone studio polish matching the Reel grade
-    rgb = img.convert("RGB")
-    rgb = ImageEnhance.Brightness(rgb).enhance(1.03)
-    rgb = ImageEnhance.Contrast(rgb).enhance(1.06)
-    rgb = ImageEnhance.Color(rgb).enhance(1.03)
-    rgb = ImageEnhance.Sharpness(rgb).enhance(1.10)
-    canvas = rgb.convert("RGBA")
+        max_patch_w = max(64, int(round(w * 0.96)))
+        if top_patch.width > max_patch_w:
+            r = max_patch_w / float(top_patch.width)
+            top_patch = top_patch.resize((max_patch_w, max(16, int(round(top_patch.height * r)))), Image.Resampling.LANCZOS)
+        if bot_patch.width > max_patch_w:
+            r = max_patch_w / float(bot_patch.width)
+            bot_patch = bot_patch.resize((max_patch_w, max(16, int(round(bot_patch.height * r)))), Image.Resampling.LANCZOS)
 
-    w, h = canvas.size
-    scale = min(w, h) / 1080.0
+        overlap_px = int(round(16 * scale))
+        total_block_h = top_patch.height + bot_patch.height - overlap_px
+        block_y0 = int(round(h * (center_y_pct / 100.0))) - total_block_h // 2
+        block_y0 = max(0, min(max(0, h - total_block_h), block_y0))
 
-    font_top = _load_font(int(round(62 * scale)), bold=False)
-    font_bot = _load_font(int(round(58 * scale)), bold=False)
+        # Paste green bottom banner first, then black tilted top banner slightly overlapping on top
+        bot_x = max(0, (w - bot_patch.width) // 2)
+        bot_y = max(0, min(max(0, h - bot_patch.height), block_y0 + top_patch.height - overlap_px))
+        canvas.alpha_composite(bot_patch, (bot_x, bot_y))
 
-    pad_x_top = int(round(38 * scale))
-    pad_y_top = int(round(20 * scale))
-    pad_x_bot = int(round(42 * scale))
-    pad_y_bot = int(round(22 * scale))
-    line_gap_bot = int(round(14 * scale))
+        top_x = max(0, (w - top_patch.width) // 2)
+        top_y = max(0, min(max(0, h - top_patch.height), block_y0))
+        canvas.alpha_composite(top_patch, (top_x, top_y))
 
-    # Pillow rotate() positive angle = counter-clockwise (matches Screenshot 3 slight upward-right tilt!)
-    top_patch = _render_banner_patch(
-        [top_text],
-        font=font_top,
-        bg_rgba=(14, 14, 14, 255),
-        text_rgba=(255, 255, 255, 255),
-        pad_x=pad_x_top,
-        pad_y=pad_y_top,
-        line_gap=0,
-        angle_deg=top_angle_deg,
-    )
-    bot_patch = _render_banner_patch(
-        bottom_lines,
-        font=font_bot,
-        bg_rgba=(20, 77, 46, 255),  # Deep Forest Green #144D2E
-        text_rgba=(255, 255, 255, 255),
-        pad_x=pad_x_bot,
-        pad_y=pad_y_bot,
-        line_gap=line_gap_bot,
-        angle_deg=bottom_angle_deg,
-    )
-
-    overlap_px = int(round(16 * scale))
-    total_block_h = top_patch.height + bot_patch.height - overlap_px
-    block_y0 = int(round(h * (center_y_pct / 100.0))) - total_block_h // 2
-
-    # Paste green bottom banner first, then black tilted top banner slightly overlapping on top
-    bot_x = (w - bot_patch.width) // 2
-    bot_y = block_y0 + top_patch.height - overlap_px
-    canvas.alpha_composite(bot_patch, (bot_x, bot_y))
-
-    top_x = (w - top_patch.width) // 2
-    top_y = block_y0
-    canvas.alpha_composite(top_patch, (top_x, top_y))
-
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    canvas.convert("RGB").save(output_path, quality=96, subsampling=0)
-    if tmp_frame and os.path.exists(tmp_frame):
-        os.remove(tmp_frame)
-    print(f"COVER_SAVED: {output_path} ({w}x{h})")
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        canvas.convert("RGB").save(output_path, quality=96, subsampling=0)
+        print(f"COVER_SAVED: {output_path} ({w}x{h})")
+    finally:
+        if tmp_frame and os.path.exists(tmp_frame):
+            try:
+                os.remove(tmp_frame)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

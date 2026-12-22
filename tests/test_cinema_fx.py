@@ -174,19 +174,16 @@ class TestCinemaFXAndVoice(unittest.TestCase):
             out_b = apply_color_adjust(src, {"lut_path": lut_path, "lut_strength": 100})
             self.assertGreater(float(out_b[120:160, 70:110, 2].mean()), float(out_a[120:160, 70:110, 2].mean()) + 10.0)
 
-    def test_light_leak_transition_renders_warm_midpoint(self):
-        from transitions_and_fx import render_transition_frames
-        a = [np.full((128, 72, 3), 40, dtype=np.uint8) for _ in range(5)]
-        b = [np.full((128, 72, 3), 40, dtype=np.uint8) for _ in range(5)]
-        out = render_transition_frames(a, b, trans_type="light_leak")
-        self.assertEqual(len(out), 5)
-        for f in out:
-            self.assertEqual(f.shape, (128, 72, 3))
-            self.assertEqual(f.dtype, np.uint8)
-        mid = out[2].astype(np.float32)
-        self.assertGreater(float(mid.mean()), 45.0)
-        # Warm amber/gold: red channel exceeds blue channel
-        self.assertGreater(float(mid[:, :, 2].mean()), float(mid[:, :, 0].mean()))
+    def test_light_leak_removed_and_per_clip_color_merge(self):
+        from transitions_and_fx import PRO_TRANSITION_TYPES, merge_color_adjust
+        self.assertNotIn("light_leak", PRO_TRANSITION_TYPES)
+        global_ca = {"contrast": 12, "shadow_tint": "cool_teal", "vignette": 18}
+        merged = merge_color_adjust(global_ca, {"brightness": 10, "contrast": 20})
+        self.assertEqual(merged["contrast"], 20)
+        self.assertEqual(merged["brightness"], 10)
+        self.assertEqual(merged["shadow_tint"], "cool_teal")
+        self.assertEqual(merge_color_adjust(global_ca, {}), {})
+        self.assertEqual(merge_color_adjust(global_ca, None), global_ca)
 
 
 if __name__ == "__main__":

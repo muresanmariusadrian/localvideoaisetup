@@ -18,7 +18,6 @@ import sys
 _RAW_SYSTEM = platform.system().lower()
 IS_WINDOWS = (_RAW_SYSTEM == "windows") or sys.platform.startswith("win")
 IS_MACOS = (_RAW_SYSTEM == "darwin") or (sys.platform == "darwin")
-IS_LINUX = (_RAW_SYSTEM == "linux") or sys.platform.startswith("linux")
 PLATFORM_NAME = "windows" if IS_WINDOWS else ("macos" if IS_MACOS else _RAW_SYSTEM)
 MACHINE_ARCH = platform.machine().lower()
 

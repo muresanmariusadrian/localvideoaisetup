@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+import threading
 import numpy as np
 import cv2
 from studio_platform import resolve_ffmpeg_exe
@@ -22,32 +23,103 @@ RESOLUTION_PRESETS = {
     "4:5": (1080, 1350),
 }
 
-_FACE_CASCADE = None
+_FACE_CASCADE_TLS = threading.local()
+_INSPECT_CACHE = {}
+_INSPECT_CACHE_LOCK = threading.Lock()
+_HAS_ZSCALE_TONEMAP = None
 
 
 def get_ffmpeg_exe():
     return resolve_ffmpeg_exe()
 
 
+def read_exact_bytes(stream, n_bytes):
+    """Reads exactly n_bytes from a binary pipe (handling partial reads safely on Windows/macOS)."""
+    chunks = []
+    rem = int(n_bytes)
+    while rem > 0:
+        chunk = stream.read(rem)
+        if not chunk:
+            return None
+        chunks.append(chunk)
+        rem -= len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def build_h264_encoder_args(encoder="libx264", crf=11, amf_qp=13, vt_q=72, preset="fast"):
+    """Shared H.264 + Rec.709 color-tag FFmpeg args for studio intermediate normalizers."""
+    color_tags = [
+        "-color_range", "tv",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-colorspace", "bt709",
+    ]
+    if encoder == "h264_amf":
+        return [
+            "-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp",
+            "-qp_i", str(amf_qp), "-qp_p", str(amf_qp), "-pix_fmt", "yuv420p",
+        ] + color_tags
+    if encoder == "h264_videotoolbox":
+        return [
+            "-c:v", "h264_videotoolbox", "-q:v", str(vt_q), "-allow_sw", "1", "-pix_fmt", "yuv420p",
+        ] + color_tags
+    return [
+        "-c:v", "libx264", "-preset", str(preset), "-crf", str(crf), "-pix_fmt", "yuv420p",
+    ] + color_tags
+
+
+def build_hdr_tonemap_filter(meta=None):
+    """Returns a Rec.709 HDR-to-SDR tone-mapping filter string for iPhone HLG/PQ/Dolby Vision.
+    Uses setparams + zscale + Hable tonemap when available in FFmpeg, falling back to curves/eq."""
+    global _HAS_ZSCALE_TONEMAP
+    if _HAS_ZSCALE_TONEMAP is None:
+        try:
+            res = subprocess.run(
+                [get_ffmpeg_exe(), "-hide_banner", "-filters"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            txt = (res.stdout or "") + (res.stderr or "")
+            _HAS_ZSCALE_TONEMAP = (" zscale " in txt) and (" tonemap " in txt)
+        except Exception:
+            _HAS_ZSCALE_TONEMAP = False
+    if _HAS_ZSCALE_TONEMAP:
+        raw_stream = str((meta or {}).get("raw_video_stream") or "").lower()
+        trc = "smpte2084" if "smpte2084" in raw_stream else "arib-std-b67"
+        return (
+            f"setparams=color_primaries=bt2020:color_trc={trc}:colorspace=bt2020nc,"
+            "zscale=t=linear:npl=100,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+            "zscale=t=bt709:m=bt709:r=tv"
+        )
+    return "curves=master='0/0 0.72/0.76 1/0.96',eq=saturation=1.05:contrast=1.03"
+
+
 def _get_face_cascade():
-    global _FACE_CASCADE
-    if _FACE_CASCADE is None:
+    cascade = getattr(_FACE_CASCADE_TLS, "cascade", None)
+    if cascade is None:
         try:
             xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
             if os.path.exists(xml_path):
-                _FACE_CASCADE = cv2.CascadeClassifier(xml_path)
+                cascade = cv2.CascadeClassifier(xml_path)
+            else:
+                cascade = False
         except Exception:
-            _FACE_CASCADE = False
-    return _FACE_CASCADE if _FACE_CASCADE is not False else None
+            cascade = False
+        _FACE_CASCADE_TLS.cascade = cascade
+    return cascade if cascade is not False else None
 
 
 def detect_subject_focus_xy(img_bgr):
     """Detects the primary subject's face focal point [fx, fy] (normalized 0.0..1.0) and bounding box
     using OpenCV's fast Haar Frontal Face detector. Returns (focus_xy, bbox_norm)."""
     h, w = img_bgr.shape[:2]
-    scale = 480.0 / max(h, w, 1)
+    scale = min(1.0, 480.0 / max(h, w, 1))
     sw, sh = max(int(round(w * scale)), 64), max(int(round(h * scale)), 64)
-    small = cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    small = img_bgr if (sw == w and sh == h) else cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
 
     cascade = _get_face_cascade()
     if cascade is not None:
@@ -72,6 +144,19 @@ def inspect_media(path, detect_focus=True):
     Returns structured metadata dictionary including optional auto-detected face focus coordinates."""
     if not os.path.exists(path):
         raise FileNotFoundError(f"Media file not found: {path}")
+
+    abs_path = os.path.abspath(path)
+    try:
+        st = os.stat(abs_path)
+        cache_key = (abs_path, st.st_mtime_ns, st.st_size, bool(detect_focus))
+    except OSError:
+        cache_key = None
+
+    if cache_key is not None:
+        with _INSPECT_CACHE_LOCK:
+            cached = _INSPECT_CACHE.get(cache_key)
+            if cached is not None:
+                return dict(cached)
 
     ext = os.path.splitext(path)[1].lower()
     if ext in PHOTO_EXTS:
@@ -126,7 +211,7 @@ def inspect_media(path, detect_focus=True):
     w = int(m_res.group(1)) if m_res else 1920
     h = int(m_res.group(2)) if m_res else 1080
 
-    m_rot = re.search(r"rotation of (-?\d+\.\d+) degrees", stderr)
+    m_rot = re.search(r"rotation of (-?\d+(?:\.\d+)?) degrees", stderr)
     rot_deg = float(m_rot.group(1)) if m_rot else 0.0
     if abs(rot_deg) in (90.0, 270.0):
         w, h = h, w
@@ -157,6 +242,11 @@ def inspect_media(path, detect_focus=True):
             info["subject_bbox_norm"] = bbox
         else:
             info["auto_focus_xy"] = [0.5, 0.42]
+    if cache_key is not None:
+        with _INSPECT_CACHE_LOCK:
+            if len(_INSPECT_CACHE) >= 128:
+                _INSPECT_CACHE.pop(next(iter(_INSPECT_CACHE)))
+            _INSPECT_CACHE[cache_key] = dict(info)
     return info
 
 
@@ -239,6 +329,9 @@ def normalize_video_clip(
         vf_parts.append(f"setpts={pts_mult:.4f}*PTS")
 
     vf_parts.append(f"fps={target_fps}")
+    if meta.get("is_hdr"):
+        # Tone-map HDR (HLG/PQ BT.2020) in native bit-depth BEFORE scale/crop so zscale reads stream metadata intact
+        vf_parts.append(build_hdr_tonemap_filter(meta))
 
     if fit_mode == "blur_pad":
         vf_parts.append(
@@ -276,9 +369,7 @@ def normalize_video_clip(
                 f"crop={target_w}:{target_h}:clip((iw-{target_w})*{fx:.3f}\\,0\\,iw-{target_w}):clip((ih-{target_h})*{fy:.3f}\\,0\\,ih-{target_h})"
             )
 
-    if meta.get("is_hdr"):
-        vf_parts.append("curves=master='0/0 0.72/0.76 1/0.96',eq=saturation=1.05:contrast=1.03")
-    vf_parts.append("format=yuv420p")
+    vf_parts.append("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p")
 
     vf_str = ",".join(vf_parts)
 
@@ -286,33 +377,12 @@ def normalize_video_clip(
         c = [ffmpeg_exe, "-y"]
         if start_sec > 0:
             c += ["-ss", f"{start_sec:.3f}"]
-        c += ["-i", input_path]
+        # Input-side -t so setpts slow-motion (speed < 1.0) outputs the full duration_sec / speed
         if duration_sec is not None and duration_sec > 0:
             c += ["-t", f"{duration_sec:.3f}"]
+        c += ["-i", input_path]
         c += ["-vf", vf_str]
-        if enc == "h264_amf":
-            c += [
-                "-c:v", "h264_amf",
-                "-quality", "quality",
-                "-rc", "cqp",
-                "-qp_i", "13",
-                "-qp_p", "13",
-                "-pix_fmt", "yuv420p",
-            ]
-        elif enc == "h264_videotoolbox":
-            c += [
-                "-c:v", "h264_videotoolbox",
-                "-q:v", "72",
-                "-allow_sw", "1",
-                "-pix_fmt", "yuv420p",
-            ]
-        else:
-            c += [
-                "-c:v", "libx264",
-                "-preset", "fast",
-                "-crf", "11",
-                "-pix_fmt", "yuv420p",
-            ]
+        c += build_h264_encoder_args(enc, crf=11, amf_qp=13, vt_q=72, preset="fast")
         # Video-only cache: audio is decoded losslessly directly from the original camera file during master mix
         c += ["-an", stage_out]
         return c

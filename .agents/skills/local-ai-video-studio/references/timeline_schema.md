@@ -1,6 +1,6 @@
 # Timeline JSON Schema — Compact Reference
 
-Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp4>]` (output path is CLI-only — do not put `"output"` in JSON; defaults to `D:\SonyCamera\EditateVideo\<name>.mp4`).
+Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp4>]` (output path is CLI-only — do not put `"output"` in JSON; defaults to `<MediaRoot>/EditateVideo/<name>.mp4`).
 
 ## Top-Level Fields
 | Field | Type | Default | Notes |
@@ -9,7 +9,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp
 | `resolution` | string | `"9:16"` | `"9:16"` (1080×1920), `"9:16_4k"`, `"4:5"`, `"1:1"`, `"16:9"`, `"4k"`, `"source"` |
 | `fps` | int/str | `25` | `25` (Sony PAL), `50`, `60`, `"source"` |
 | `export_quality` | string | `"master_max"` | `"master_max"` (x264 CRF 15, `slow`, max 80M, Level 5.1, AAC 320k) or `"instagram_max"` (x264 CRF 17, `medium`, max 18M, Level 4.1, AAC 192k) |
-| `encoder` / `crf` / `x264_preset` | str/int/str | from profile | Override encoder (`"libx264"` or `"h264_amf"`), CRF, or x264 preset (`"slow"`, `"medium"`, etc.) |
+| `encoder` / `crf` / `x264_preset` | str/int/str | from profile | Override encoder (`"libx264"`, `"h264_amf"`, or `"h264_videotoolbox"`), CRF, or x264 preset (`"slow"`, `"medium"`, etc.) |
 | `color_grade` | string | `"none"` | Keep `"none"` for pure Sony S-Cinetone |
 | `color_adjust` | object | `{}` | `temperature`, `tint`, `brightness`, `contrast`, `saturation`, `highlights`, `shadows`, `clarity` (`-100..100`); `denoise` (`1..50` chroma-only, `>50` light luma), `sharpen` (`0..100` luma-only), `dehaze` (`0..100`); cinema look: `bloom` (`0..100`, Pro-Mist glow), `halation` (`0..100`), `vignette` (`0..100`, optional `vignette_midpoint`), `film_grain` (`0..100` animated luma-only 35mm grain), `lut_path` + `lut_strength` (`0..100`, 3D `.cube` LUT), `shadow_tint` / `highlight_tint` (`"cool_slate"`, `"cool_teal"`, `"emerald_subtle"`, `"warm_espresso"`, `"warm_cream"`, `"warm_gold"`, `"#RRGGBB"`, or `{"color":...,"strength":...}`) with `shadow_tint_strength` / `highlight_tint_strength`. Pass `{}` to clear preset defaults. |
 | `fade_in_sec` / `fade_out_sec` | float | `0.0` | Smooth S-curve cinema fade-in/out from/to black |
@@ -52,8 +52,8 @@ Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp
 | `auto_reframe` | bool/str/obj | *(inherits global)* | Per-clip dynamic YuNet + L1 face-tracking reframe (`"track_face"`, `"gentle"`, `"dynamic"`) |
 | `fit_mode` | string | `"smart_crop"` | `"smart_crop"`, `"blur_pad"`, `"contain"` |
 | `focus_xy` | `[x,y]`/`"auto"` | `"auto"` | Normalized focal center |
-| `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"light_leak"` (`0.50–0.65s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"bw_fade"` (`0.65s` color→B&W dissolve→color), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
-| `color_adjust` | object | *(inherits global)* | Optional per-clip tone override |
+| `transition_to_next` | object | *(omit = hard cut)* | Curated Cinema Set: omit/`"none"` (Hard Cut), `"dip_to_black"` (`0.32–0.60s`), `"crossfade"` (`0.55s`), `"luma_fade"` (`0.55s`), `"focus_rack"` (`0.36–0.50s`), `"zoom_in"` (`0.40–0.55s`), `"bw_fade"` (`0.65s` color→B&W dissolve→color), `"whip_pan_right"` / `"whip_pan_left"` (`0.30s`) |
+| `color_adjust` | object | *(inherits global)* | Optional per-clip tone overrides merged on top of top-level `color_adjust` (pass `{}` to clear) |
 | `bw_fade` | str/obj | *(none)* | Optional per-clip B&W color fade: `"to_bw"`, `"from_bw"`, `"in_out"`, `"full"`, or `{"mode":"color_to_bw"\|"bw_to_color"\|"to_bw_and_back","fade_in_sec":0.6,"fade_out_sec":0.6,"bw_style":"cinema","intensity":1.0}` |
 | `stabilize` | bool/str/obj | *(inherits global)* | Optional per-clip Cinema L1 optical stabilization (`"cinema"`, `"gentle"`, `"strong"`, `"tripod"`, or `{"mode":"cinema","crop_scale":1.10}`) |
 | `motion_blur` | bool/str/obj | *(inherits global)* | Optional per-clip optical-flow motion blur (`"subtle"`, `"cinema"`, `"strong"`, `"dreamy"`, or `{"shutter_angle":180,"samples":9,"quality":"cinema","occlusion_guard":true}`) |
@@ -62,7 +62,7 @@ Consumed by `video_studio_cli.py render --timeline <file.json> [--output <out.mp
 ## Minimal Example (Preset + On-Screen Question + Multi-Focal Cuts)
 ```json
 {
-  "preset": "alexandra_reel",
+  "preset": "alexandra_golden_slate",
   "questions": [
     { "start_sec": 0.42, "end_sec": 2.95, "text": "Ce facem pentru susținerea imunității?" }
   ],

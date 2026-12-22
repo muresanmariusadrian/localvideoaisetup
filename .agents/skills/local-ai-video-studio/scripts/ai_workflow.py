@@ -5,6 +5,7 @@ crop alternation, and ripple subtitle remapping onto the local CPU so any LLM
 spends minimal tokens directing creative intent.
 """
 
+import json
 import os
 import re
 import unicodedata
@@ -357,6 +358,21 @@ def remap_cues_to_segments(cues, segments, transition_overlaps=None):
                     "end_sec": round(tl_b, 3),
                     "text": cue["text"],
                 }
+                if isinstance(cue.get("words"), list) and cue["words"]:
+                    remapped_words = []
+                    for w_obj in cue["words"]:
+                        if not isinstance(w_obj, dict):
+                            continue
+                        wa = float(w_obj.get("start_sec", ca))
+                        wb = float(w_obj.get("end_sec", cb))
+                        if wb <= sa or wa >= sb:
+                            continue
+                        nw = dict(w_obj)
+                        nw["start_sec"] = round(seg_tl_starts[j] + max(wa, sa) - sa, 3)
+                        nw["end_sec"] = round(max(nw["start_sec"] + 0.02, seg_tl_starts[j] + min(wb, sb) - sa), 3)
+                        remapped_words.append(nw)
+                    if remapped_words:
+                        new_cue["words"] = remapped_words
                 if len(cue) > 3:
                     for opt_k in ("style", "font", "color", "size", "y_pct", "max_lines", "animation", "highlight_words"):
                         if opt_k in cue and cue[opt_k] is not None:
@@ -372,7 +388,7 @@ def build_auto_draft_timeline(
     duration_sec,
     silences=None,
     cues=None,
-    preset="alexandra_reel",
+    preset="alexandra_golden_slate",
     auto_cut=True,
     alternate_crops=True,
     crop_cycle=(1.0, 1.16, 1.28, 1.16),
@@ -842,13 +858,14 @@ def build_folder_visual_index(folder_path, contact_sheet_path, max_clips=32):
 # ==============================================================================
 
 KNOWN_TOP_LEVEL_KEYS = {
-    "preset", "studio_preset", "_resolved_preset", "resolution", "fps",
+    "preset", "studio_preset", "_resolved_preset", "_unknown_preset", "question_defaults",
+    "resolution", "fps",
     "export_quality", "encoder", "crf", "x264_preset", "color_grade",
     "color_adjust", "fade_in_sec", "fade_out_sec", "bw_fade_in_sec",
     "bw_fade_out_sec", "bw_style", "color_fades", "pictures", "image_overlays",
     "b_roll", "video_overlays",
     "loudnorm", "voice_enhance", "stabilize", "motion_blur", "auto_reframe", "audio",
-    "beat_sync", "enable_transition_sfx", "questions", "subtitle_style",
+    "beat_sync", "enable_transition_sfx", "sfx_volume", "questions", "subtitle_style",
     "subtitle_position", "subtitle_y_pct", "subtitle_font", "subtitle_color",
     "subtitle_size", "subtitle_max_lines", "subtitle_language",
     "auto_subtitles_ro", "subtitles_from", "subtitles_srt", "subtitles",
@@ -889,6 +906,8 @@ def check_timeline(raw_tl, resolve_fn=None, strict=False):
             warnings.append(msg)
 
     tl = resolve_fn(raw_tl) if resolve_fn else dict(raw_tl)
+    if tl.get("_unknown_preset"):
+        errors.append(f"Unknown preset '{tl['_unknown_preset']}'. Run `studio schema --text` to see valid presets.")
     clips = tl.get("clips") or []
     if not clips or not isinstance(clips, list):
         errors.append("Timeline must contain a non-empty 'clips' list.")
@@ -969,7 +988,8 @@ def check_timeline(raw_tl, resolve_fn=None, strict=False):
             elif isinstance(trans, dict):
                 t_type = str(trans.get("type", "none") or "none").strip().lower()
                 t_dur = float(trans.get("duration_sec", 0.65 if t_type == "bw_fade" else 0.50) or 0.0)
-            if t_type not in ("none", "cut", "hard_cut", "") and t_type not in PRO_TRANSITION_TYPES:
+            _allowed_trans = set(PRO_TRANSITION_TYPES) | {"bw_dissolve", "color_to_bw", "smooth_zoom_in", "iris_blur_in"}
+            if t_type not in ("none", "cut", "hard_cut", "") and t_type not in _allowed_trans:
                 hint = difflib.get_close_matches(t_type, PRO_TRANSITION_TYPES, n=1, cutoff=0.5)
                 errors.append(
                     f"clips[{idx}].transition_to_next unknown type '{t_type}'"
@@ -1204,10 +1224,13 @@ def render_timeline_storyboard(
         composite_pictures_on_frame,
         composite_subtitle_on_frame,
         has_active_color_adjust,
+        merge_color_adjust,
         render_photo_clip_base_frame,
     )
 
     tl = resolve_fn(raw_tl) if resolve_fn else dict(raw_tl)
+    if tl.get("_unknown_preset"):
+        raise ValueError(f"Unknown preset '{tl['_unknown_preset']}'. Run `studio schema --text` to see valid presets.")
     clips = tl.get("clips") or []
     if not clips:
         raise ValueError("Timeline JSON must contain a non-empty 'clips' list.")
@@ -1293,18 +1316,39 @@ def render_timeline_storyboard(
     sample_times = _select_storyboard_times(total_dur, n_req, priority_windows=priority_windows)
 
     from broll_engine import BRollOverlayManager
+    from audio_engine import parse_srt_file
+    from studio_platform import MODEL_CACHE_DIR
     below_broll_mgr = BRollOverlayManager(broll_items, pw, ph, global_color_adjust=global_ca, z_filter="below_subtitles")
     above_broll_mgr = BRollOverlayManager(broll_items, pw, ph, global_color_adjust=global_ca, z_filter="above_subtitles")
-    subtitle_cues = list(tl.get("subtitles") or [])
+    subtitle_cues = []
+    if tl.get("subtitles_srt") and os.path.exists(str(tl.get("subtitles_srt"))):
+        subtitle_cues.extend(parse_srt_file(tl["subtitles_srt"]))
+    if tl.get("subtitles_from") and os.path.exists(str(tl.get("subtitles_from"))):
+        with open(str(tl["subtitles_from"]), "r", encoding="utf-8-sig") as sf:
+            sf_data = json.load(sf)
+        sf_cues = sf_data.get("cues", sf_data.get("subtitles", sf_data if isinstance(sf_data, list) else []))
+        for sc in sf_cues:
+            if isinstance(sc, dict) and sc.get("text"):
+                subtitle_cues.append(dict(sc))
+    subtitle_cues.extend(list(tl.get("subtitles") or []))
 
-    # Open VideoCapture handles lazily per unique source video and release all in finally
+    fade_in_tl_sec = max(0.0, float(tl.get("fade_in_sec", 0.0) or 0.0))
+    fade_out_tl_sec = max(0.0, float(tl.get("fade_out_sec", 0.0) or 0.0))
+
+    # Optional pinned Golden Reference tile for Alexandra presets when models/golden_reference_alexandra.jpg exists
+    golden_ref_path = os.path.join(MODEL_CACHE_DIR, "golden_reference_alexandra.jpg")
+    resolved_preset = str(tl.get("_resolved_preset") or tl.get("preset") or "").lower()
+    include_ref_tile = ("alexandra" in resolved_preset) and os.path.isfile(golden_ref_path)
+
+    # Open VideoCapture handles lazily (capped at 2 concurrent decoders to bound 4K RAM)
     caps = {}
     photo_cache = {}
     reframe_traj_cache = {}
     tile_w = 270 if ph >= pw else 360
     tile_h = max(64, int(round(tile_w * (ph / float(max(pw, 1))))))
-    cols = min(4, n_req)
-    rows = int(np.ceil(n_req / float(cols)))
+    total_tiles = n_req + (1 if include_ref_tile else 0)
+    cols = min(4, total_tiles)
+    rows = int(np.ceil(total_tiles / float(cols)))
     sheet = np.zeros((rows * tile_h, cols * tile_w, 3), dtype=np.uint8)
     rendered_times = []
 
@@ -1332,6 +1376,9 @@ def render_timeline_storyboard(
                 frm = photo_cache[pk].copy()
             else:
                 if sp["abs_p"] not in caps:
+                    if len(caps) >= 2:
+                        old_k = next(iter(caps))
+                        caps.pop(old_k).release()
                     caps[sp["abs_p"]] = cv2.VideoCapture(sp["abs_p"])
                 cap = caps[sp["abs_p"]]
                 src_fps = float(cap.get(cv2.CAP_PROP_FPS) or meta.get("fps") or 25.0)
@@ -1344,6 +1391,8 @@ def render_timeline_storyboard(
                     frm = np.zeros((ph, pw, 3), dtype=np.uint8)
                 else:
                     eff_focus_xy = c.get("focus_xy")
+                    if eff_focus_xy in (None, "auto"):
+                        eff_focus_xy = meta.get("auto_focus_xy")
                     rf_cfg = parse_auto_reframe_config(c.get("auto_reframe", global_auto_reframe))
                     if rf_cfg is not None:
                         if sp_idx not in reframe_traj_cache:
@@ -1374,9 +1423,9 @@ def render_timeline_storyboard(
                     )
                     del raw_frm
 
-            # Per-clip look & B&W fade
+            # Per-clip look & B&W fade (inherits global color_adjust and merges per-clip overrides)
             cg = c.get("color_grade", global_cg)
-            ca = c.get("color_adjust", global_ca)
+            ca = merge_color_adjust(global_ca, c.get("color_adjust"))
             if cg:
                 frm = apply_color_grade(frm, cg)
             if has_active_color_adjust(ca):
@@ -1386,11 +1435,10 @@ def render_timeline_storyboard(
                 cur_c = min(tot_c - 1, int(round(local_t * target_fps)))
                 frm = apply_clip_bw_fade(frm, cur_c, tot_c, target_fps, c.get("bw_fade"))
 
-            # Timeline-level zoom_moments, B&W fades, b_roll[], pictures[], and subtitles[]
+            # Timeline-level compositing order matched 1:1 with cmd_render:
+            # pre_zooms -> pre_cf -> tl_bw -> below_broll -> below_pics -> subtitles -> above_pics -> above_broll -> post_cf -> post_zooms -> black fades
             if pre_zooms:
                 frm = apply_zoom_moments(frm, t_now, pre_zooms, default_focus_xy=(0.5, 0.42))
-            if below_broll_mgr:
-                frm = below_broll_mgr.composite(frm, t_now, frame_idx=i)
             if pre_cf:
                 frm = apply_color_fades(frm, t_now, pre_cf)
             tl_bw = 0.0
@@ -1402,6 +1450,8 @@ def render_timeline_storyboard(
                 tl_bw = max(tl_bw, u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
             if tl_bw > 0.002:
                 frm = apply_bw_blend(frm, tl_bw, bw_style=global_bw_style)
+            if below_broll_mgr:
+                frm = below_broll_mgr.composite(frm, t_now, frame_idx=i)
 
             if below_pics:
                 frm = composite_pictures_on_frame(frm, t_now, below_pics)
@@ -1427,6 +1477,16 @@ def render_timeline_storyboard(
             if post_zooms:
                 frm = apply_zoom_moments(frm, t_now, post_zooms, default_focus_xy=(0.5, 0.48))
 
+            fade_gain = 1.0
+            if fade_in_tl_sec > 0.0 and t_now < fade_in_tl_sec:
+                u = max(0.0, t_now / fade_in_tl_sec)
+                fade_gain = min(fade_gain, u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+            if fade_out_tl_sec > 0.0 and (total_dur - t_now) < fade_out_tl_sec:
+                u = max(0.0, (total_dur - t_now) / fade_out_tl_sec)
+                fade_gain = min(fade_gain, u * u * u * (u * (u * 6.0 - 15.0) + 10.0))
+            if fade_gain < 0.999:
+                frm = cv2.convertScaleAbs(frm, alpha=float(fade_gain), beta=0)
+
             th = cv2.resize(frm, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
             del frm
             label = f"{t_now:.2f}s | C{sp_idx}"
@@ -1434,6 +1494,15 @@ def render_timeline_storyboard(
             r, col = i // cols, i % cols
             sheet[r * tile_h:(r + 1) * tile_h, col * tile_w:(col + 1) * tile_w] = tile
             rendered_times.append(round(t_now, 2))
+
+        if include_ref_tile:
+            ref_im = cv2.imread(golden_ref_path, cv2.IMREAD_COLOR)
+            if ref_im is not None:
+                ref_fit = _fit_preview_frame(ref_im, tile_w, tile_h, fit_mode="smart_crop")
+                ref_tile = _draw_index_tile_header(ref_fit, "GOLDEN REF", has_face=False, is_best_cover=True)
+                idx_ref = len(rendered_times)
+                r, col = idx_ref // cols, idx_ref % cols
+                sheet[r * tile_h:(r + 1) * tile_h, col * tile_w:(col + 1) * tile_w] = ref_tile
     finally:
         for cap in caps.values():
             cap.release()
@@ -1452,6 +1521,7 @@ def render_timeline_storyboard(
         "total_duration_sec": round(total_dur, 3),
         "frames_rendered": len(rendered_times),
         "sampled_times_sec": rendered_times,
+        "reference_tile_included": include_ref_tile,
     }
 
 
@@ -1653,8 +1723,47 @@ def edit_add_question(tl, start_sec, end_sec, text, y_pct=None, font=None, size=
     return {"status": "ok", "action": "add_question", "question_count": len(qs), "added": entry}
 
 
+def _ripple_shift_words(words, cut_start, cut_end):
+    """Shifts and prunes per-word timestamps in sync with a ripple cut [cut_start, cut_end]."""
+    if not isinstance(words, list) or not words:
+        return words
+    cut_dur = cut_end - cut_start
+    out = []
+    for w in words:
+        if not isinstance(w, dict):
+            continue
+        wa = float(w.get("start_sec", 0.0))
+        wb = float(w.get("end_sec", wa))
+        if wb <= cut_start:
+            out.append(dict(w))
+        elif wa >= cut_end:
+            nw = dict(w)
+            nw["start_sec"] = round(max(0.0, wa - cut_dur), 3)
+            nw["end_sec"] = round(max(nw["start_sec"] + 0.02, wb - cut_dur), 3)
+            out.append(nw)
+        elif wa >= cut_start and wb <= cut_end:
+            continue
+        elif wa < cut_start and wb > cut_end:
+            nw = dict(w)
+            nw["end_sec"] = round(max(wa + 0.02, wb - cut_dur), 3)
+            out.append(nw)
+        elif wa < cut_start:
+            if (cut_start - wa) >= 0.03:
+                nw = dict(w)
+                nw["end_sec"] = round(cut_start, 3)
+                out.append(nw)
+        else:
+            rem = wb - cut_end
+            if rem >= 0.03:
+                nw = dict(w)
+                nw["start_sec"] = round(cut_start, 3)
+                nw["end_sec"] = round(cut_start + rem, 3)
+                out.append(nw)
+    return out
+
+
 def _ripple_shift_timed_list(items, cut_start, cut_end):
-    """Shifts or trims timed overlay/cue dicts in O(N) when [cut_start, cut_end] is ripple-removed."""
+    """Shifts or trims timed overlay/cue dicts (including word-level timestamps) in O(N) when [cut_start, cut_end] is ripple-removed."""
     if not items:
         return items
     cut_dur = cut_end - cut_start
@@ -1683,6 +1792,8 @@ def _ripple_shift_timed_list(items, cut_start, cut_end):
             ni["start_sec"] = round(max(0.0, a - cut_dur), 3)
             if has_end:
                 ni["end_sec"] = round(max(ni["start_sec"] + 0.05, b - cut_dur), 3)
+            if isinstance(ni.get("words"), list):
+                ni["words"] = _ripple_shift_words(ni["words"], cut_start, cut_end)
             out.append(ni)
             continue
         # Partially overlapping cut -> trim cleanly
@@ -1701,8 +1812,26 @@ def _ripple_shift_timed_list(items, cut_start, cut_end):
             ni["start_sec"] = round(cut_start, 3)
             if has_end:
                 ni["end_sec"] = round(cut_start + rem, 3)
+        if isinstance(ni.get("words"), list):
+            ni["words"] = _ripple_shift_words(ni["words"], cut_start, cut_end)
         out.append(ni)
     return out
+
+
+def _clip_transition_overlap(clip_cfg, clip_idx, total_clips, tl_dur, prev_ov=0.0):
+    if clip_idx >= total_clips - 1:
+        return 0.0
+    tr = clip_cfg.get("transition_to_next")
+    if isinstance(tr, str):
+        tr = {"type": tr}
+    elif not isinstance(tr, dict):
+        return 0.0
+    raw_t = str(tr.get("type", "none") or "none").strip().lower()
+    if raw_t in ("none", "cut", "hard_cut", ""):
+        return 0.0
+    def_d = 0.60 if raw_t == "dip_to_black" else (0.65 if raw_t in ("bw_fade", "bw_dissolve") else (0.30 if raw_t.startswith("whip_pan") else 0.50))
+    ov = max(0.0, float(tr.get("duration_sec", def_d)))
+    return min(ov, max(tl_dur * 0.45, 0.1), max(tl_dur - prev_ov - 0.1, 0.0)) if ov > 0 else 0.0
 
 
 def edit_ripple_cut_range(tl, cut_start_sec, cut_end_sec, inspect_fn=None):
@@ -1720,9 +1849,10 @@ def edit_ripple_cut_range(tl, cut_start_sec, cut_end_sec, inspect_fn=None):
 
     new_clips = []
     cursor = 0.0
+    prev_ov = 0.0
     removed_sec = 0.0
 
-    for c in clips:
+    for idx_c, c in enumerate(clips):
         speed = max(float(c.get("speed", 1.0) or 1.0), 0.1)
         src_start = max(0.0, float(c.get("start_sec", 0.0) or 0.0))
         raw_dur = c.get("duration_sec", None)
@@ -1735,9 +1865,11 @@ def edit_ripple_cut_range(tl, cut_start_sec, cut_end_sec, inspect_fn=None):
             src_dur = 2.5
 
         tl_dur = src_dur / speed
-        tl_a = cursor
-        tl_b = cursor + tl_dur
+        tl_a = max(0.0, cursor - prev_ov)
+        tl_b = tl_a + tl_dur
+        ov_out = _clip_transition_overlap(c, idx_c, len(clips), tl_dur, prev_ov=prev_ov)
         cursor = tl_b
+        prev_ov = ov_out
 
         # Case 1: completely outside cut
         if tl_b <= c0 or tl_a >= c1:
@@ -1964,17 +2096,9 @@ def edit_clip_settings(
 # PHASE 4: TRANSCRIPT-NATIVE EDITING (`cut-phrase`, `zoom-phrase`, `broll-phrase`, `hook-phrase`)
 # ==============================================================================
 
-_RO_ASCII_MAP = str.maketrans({
-    "ă": "a", "â": "a", "î": "i", "ș": "s", "ş": "s", "ț": "t", "ţ": "t",
-    "Ă": "a", "Â": "a", "Î": "i", "Ș": "s", "Ş": "s", "Ț": "t", "Ţ": "t",
-})
-
-
 def _norm_ascii_tokens(text):
-    """Diacritic-insensitive lowercase word tokenization for Romanian & English phrase matching."""
-    import re
-    s = str(text or "").translate(_RO_ASCII_MAP).lower()
-    return [t for t in re.findall(r"[a-z0-9]+", s) if t]
+    """Diacritic-insensitive lowercase word tokenization (NFKD + Romanian folding)."""
+    return _normalize_phrase_tokens(text)
 
 
 def _flatten_timeline_words(tl):
@@ -2024,20 +2148,26 @@ def _flatten_timeline_words(tl):
     return words
 
 
-def find_phrase_in_timeline(tl, phrase, min_score=0.55):
+def find_phrase_in_timeline(tl, phrase, min_score=0.55, occurrence=1, after_sec=None, before_sec=None):
     """Fuzzy-matches a natural-language spoken phrase against timeline `subtitles[]`
-    (diacritic-insensitive Romanian/English), returning exact {'start_sec', 'end_sec', 'matched_text', 'score'}."""
+    (diacritic-insensitive Romanian/English), returning exact {'start_sec', 'end_sec', 'matched_text', 'score'}.
+    Supports optional `occurrence` (1-based) and `after_sec`/`before_sec` bounds."""
     import difflib
     q_toks = _norm_ascii_tokens(phrase)
     if not q_toks:
         raise ValueError("Phrase must contain at least one word.")
     words = _flatten_timeline_words(tl)
+    if after_sec is not None:
+        words = [w for w in words if w["end_sec"] >= float(after_sec)]
+    if before_sec is not None:
+        words = [w for w in words if w["start_sec"] <= float(before_sec)]
     if not words:
-        raise ValueError("Timeline contains no subtitles[] to search. Run analyze/draft/transcribe first.")
+        raise ValueError("Timeline contains no subtitles[] in range to search. Run analyze/draft/transcribe first.")
 
     q_str = " ".join(q_toks)
     q_set = set(q_toks)
     qn = len(q_toks)
+    occ_target = max(1, int(occurrence or 1))
     best = None
     best_score = -1.0
 
@@ -2046,11 +2176,13 @@ def find_phrase_in_timeline(tl, phrase, min_score=0.55):
     word_toks = [w["tok"] for w in words]
 
     # Ultra-fast O(N) exact token-sequence pass (<1ms on 1,000+ words)
+    exact_hits = []
     for i in range(0, len(word_toks) - qn + 1):
         if word_toks[i:i + qn] == q_toks:
-            best = (i, i + qn)
-            best_score = 1.03
-            break
+            exact_hits.append((i, i + qn))
+    if exact_hits:
+        best = exact_hits[min(occ_target - 1, len(exact_hits) - 1)]
+        best_score = 1.03
 
     # Fuzzy fallback pass: only run SequenceMatcher on windows sharing at least 1 exact token
     def _scan(require_token_hit):
@@ -2070,7 +2202,10 @@ def find_phrase_in_timeline(tl, phrase, min_score=0.55):
                     best_score = 1.03
                     best = (i, j)
                     return
-                seq_r = difflib.SequenceMatcher(None, q_str, cand_str).ratio()
+                sm = difflib.SequenceMatcher(None, q_str, cand_str)
+                if sm.quick_ratio() * 0.65 + 0.38 <= best_score:
+                    continue
+                seq_r = sm.ratio()
                 overlap = sum(1 for t in q_toks if t in cand_toks) / float(qn)
                 score = 0.65 * seq_r + 0.35 * overlap
                 if wlen == qn:
@@ -2228,13 +2363,14 @@ def edit_hook_phrase(tl, phrase, pad_sec=0.12, transition="dip_to_black", inspec
     if not clips:
         raise ValueError("Timeline has no clips.")
 
-    # Locate the clip covering the midpoint of [h0, h1]
+    # Locate the clip covering the midpoint of [h0, h1] (accounting for transition overlaps)
     mid = 0.5 * (h0 + h1)
     cursor = 0.0
+    prev_ov = 0.0
     target_clip = None
     target_tl_a = 0.0
     target_tl_b = 0.0
-    for c in clips:
+    for idx_c, c in enumerate(clips):
         speed = max(float(c.get("speed", 1.0) or 1.0), 0.1)
         src_start = max(0.0, float(c.get("start_sec", 0.0) or 0.0))
         raw_dur = c.get("duration_sec", None)
@@ -2245,9 +2381,12 @@ def edit_hook_phrase(tl, phrase, pad_sec=0.12, transition="dip_to_black", inspec
             src_dur = max(float(meta.get("duration_sec", 2.5)) - src_start, 0.2)
         else:
             src_dur = 2.5
-        tl_a = cursor
-        tl_b = cursor + src_dur / speed
+        tl_dur = src_dur / speed
+        tl_a = max(0.0, cursor - prev_ov)
+        tl_b = tl_a + tl_dur
+        ov_out = _clip_transition_overlap(c, idx_c, len(clips), tl_dur, prev_ov=prev_ov)
         cursor = tl_b
+        prev_ov = ov_out
         if tl_a <= mid <= tl_b:
             target_clip = c
             target_tl_a, target_tl_b = tl_a, tl_b
@@ -2285,6 +2424,20 @@ def edit_hook_phrase(tl, phrase, pad_sec=0.12, transition="dip_to_black", inspec
             ns = dict(sc)
             ns["start_sec"] = round(max(0.0, sa - clamped_a), 3)
             ns["end_sec"] = round(min(hook_tl_dur, sb - clamped_a), 3)
+            if isinstance(sc.get("words"), list):
+                hw = []
+                for w_obj in sc["words"]:
+                    if not isinstance(w_obj, dict):
+                        continue
+                    wa = float(w_obj.get("start_sec", sa))
+                    wb = float(w_obj.get("end_sec", sb))
+                    if wb <= clamped_a or wa >= clamped_b:
+                        continue
+                    nw = dict(w_obj)
+                    nw["start_sec"] = round(max(0.0, wa - clamped_a), 3)
+                    nw["end_sec"] = round(min(hook_tl_dur, max(nw["start_sec"] + 0.02, wb - clamped_a)), 3)
+                    hw.append(nw)
+                ns["words"] = hw
             if ns["end_sec"] > ns["start_sec"] + 0.05:
                 hook_subs.append(ns)
 
@@ -2512,7 +2665,7 @@ def build_studio_schema(presets_dict=None, as_text=False):
     )
 
     presets = sorted(presets_dict.keys()) if isinstance(presets_dict, dict) else [
-        "alexandra_reel", "alexandra_cinema_window", "sony_cinema_reel", "sony_4k_master"
+        "alexandra_golden_slate", "alexandra_reel", "alexandra_cinema_window", "sony_cinema_reel", "sony_4k_master"
     ]
     schema = {
         "studio": "local-ai-video-studio",

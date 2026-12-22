@@ -16,25 +16,6 @@ if IS_WINDOWS and cv2.ocl.haveOpenCL():
 
 os.makedirs(MODEL_CACHE_DIR, exist_ok=True)
 
-COLOR_GRADE_PRESETS = [
-    "none",
-    "editorial_warm_clean",
-    "cinematic_teal_orange",
-    "warm_golden_hour",
-    "kodak_film",
-    "moody_matte",
-    "vibrant_pop",
-    "bw_noir",
-]
-
-TITLE_STYLES = [
-    "editorial_serif",
-    "modern_pill",
-    "cinematic_lower_third",
-    "tiktok_pop",
-    "minimal_clean",
-]
-
 SUBTITLE_STYLES = [
     "clean_minimal",
     "editorial_warm",
@@ -50,7 +31,6 @@ PRO_TRANSITION_TYPES = [
     "dip_to_black",
     "crossfade",
     "luma_fade",
-    "light_leak",
     "focus_rack",
     "zoom_in",
     "bw_fade",
@@ -58,7 +38,32 @@ PRO_TRANSITION_TYPES = [
     "whip_pan_left",
 ]
 
-_SUBTITLE_PLATE_CACHE = {}
+from collections import OrderedDict
+_SUBTITLE_PLATE_CACHE = OrderedDict()
+_SUBTITLE_PLATE_CACHE_BYTES = 0
+_SUBTITLE_PLATE_CACHE_MAX_BYTES = 192 * 1024 * 1024  # 192 MB byte budget (prevents 5-7 GB spikes at 4K)
+
+
+def _plate_cache_get(key):
+    val = _SUBTITLE_PLATE_CACHE.get(key)
+    if val is not None:
+        _SUBTITLE_PLATE_CACHE.move_to_end(key)
+    return val
+
+
+def _plate_cache_put(key, val):
+    global _SUBTITLE_PLATE_CACHE_BYTES
+    if key in _SUBTITLE_PLATE_CACHE:
+        old = _SUBTITLE_PLATE_CACHE.pop(key)
+        if isinstance(old, tuple) and len(old) >= 2:
+            _SUBTITLE_PLATE_CACHE_BYTES = max(0, _SUBTITLE_PLATE_CACHE_BYTES - getattr(old[0], "nbytes", 0) - getattr(old[1], "nbytes", 0))
+    entry_bytes = (getattr(val[0], "nbytes", 0) + getattr(val[1], "nbytes", 0)) if (isinstance(val, tuple) and len(val) >= 2) else 0
+    while _SUBTITLE_PLATE_CACHE and (_SUBTITLE_PLATE_CACHE_BYTES + entry_bytes > _SUBTITLE_PLATE_CACHE_MAX_BYTES or len(_SUBTITLE_PLATE_CACHE) >= 64):
+        _, evicted = _SUBTITLE_PLATE_CACHE.popitem(last=False)
+        if isinstance(evicted, tuple) and len(evicted) >= 2:
+            _SUBTITLE_PLATE_CACHE_BYTES = max(0, _SUBTITLE_PLATE_CACHE_BYTES - getattr(evicted[0], "nbytes", 0) - getattr(evicted[1], "nbytes", 0))
+    _SUBTITLE_PLATE_CACHE[key] = val
+    _SUBTITLE_PLATE_CACHE_BYTES += entry_bytes
 
 
 def smootherstep(t):
@@ -205,12 +210,12 @@ _SPLIT_TONE_PRESETS = {
 }
 
 
-def _parse_tint_spec(spec, default_strength=0.0):
+def _parse_tint_spec(spec, default_strength=None):
     """Parses a split-tone spec (preset name, '#RRGGBB', or {'color': ..., 'strength': ...})
     into ((r_mul, g_mul, b_mul), strength_0_100)."""
     if not spec:
         return None, 0.0
-    strength = float(default_strength or 0.0)
+    strength = float(default_strength) if default_strength is not None else None
     color_val = spec
     if isinstance(spec, dict):
         color_val = spec.get("color") or spec.get("preset") or ""
@@ -223,7 +228,7 @@ def _parse_tint_spec(spec, default_strength=0.0):
         return None, 0.0
     if key in _SPLIT_TONE_PRESETS:
         rgb = _SPLIT_TONE_PRESETS[key]
-        if strength <= 0.0:
+        if strength is None:
             strength = 18.0
         return rgb, float(np.clip(strength, 0.0, 100.0))
     if key.startswith("#") and len(key) == 7:
@@ -238,7 +243,7 @@ def _parse_tint_spec(spec, default_strength=0.0):
                 float(np.clip(g / mean_c, 0.65, 1.35)),
                 float(np.clip(b / mean_c, 0.65, 1.35)),
             )
-            if strength <= 0.0:
+            if strength is None:
                 strength = 18.0
             return rgb, float(np.clip(strength, 0.0, 100.0))
         except ValueError:
@@ -246,7 +251,7 @@ def _parse_tint_spec(spec, default_strength=0.0):
     return None, 0.0
 
 
-def _get_cached_split_tone_lut(shadow_spec, highlight_spec, shadow_strength=0.0, highlight_strength=0.0):
+def _get_cached_split_tone_lut(shadow_spec, highlight_spec, shadow_strength=None, highlight_strength=None):
     """Builds and caches a 1D 3-channel BGR LUT for smooth Hermite shadow/highlight split-toning.
     Anchors pure black (0) and pure white (255) so blacks stay clean and highlights never clip."""
     sh_rgb, sh_str = _parse_tint_spec(shadow_spec, shadow_strength)
@@ -337,6 +342,8 @@ def load_cube_lut(lut_path):
         "table_bgr": arr_bgr,
         "domain_min": domain_min,
         "domain_max": domain_max,
+        "abs_path": abs_path,
+        "mtime": mtime,
     }
     if len(_CUBE_LUT_CACHE) > 8:
         _CUBE_LUT_CACHE.clear()
@@ -357,8 +364,7 @@ def _apply_cube_lut(frame_bgr, lut_path, strength_0_100=100.0):
     if lut is None:
         return frame_bgr
 
-    abs_key = os.path.abspath(os.path.expanduser(lut_path))
-    mtime_key = (abs_key, os.path.getmtime(abs_key))
+    mtime_key = (lut["abs_path"], lut["mtime"])
     pil_flt = _PIL_CUBE_LUT_CACHE.get(mtime_key)
     if pil_flt is None:
         from PIL import ImageFilter
@@ -372,7 +378,12 @@ def _apply_cube_lut(frame_bgr, lut_path, strength_0_100=100.0):
         _PIL_CUBE_LUT_CACHE[mtime_key] = pil_flt
 
     from PIL import Image
+    dmin = lut["domain_min"]
+    dmax = lut["domain_max"]
     rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    if not (np.allclose(dmin, 0.0, atol=1e-4) and np.allclose(dmax, 1.0, atol=1e-4)):
+        denom = np.maximum(dmax - dmin, 1e-5)
+        rgb = np.clip(((rgb.astype(np.float32) / 255.0) - dmin[None, None, :]) / denom[None, None, :] * 255.0, 0, 255).astype(np.uint8)
     graded_rgb = np.asarray(Image.fromarray(rgb).filter(pil_flt), dtype=np.uint8)
     graded = cv2.cvtColor(graded_rgb, cv2.COLOR_RGB2BGR)
     if strength >= 0.995:
@@ -425,6 +436,9 @@ def _apply_optical_bloom_halation(frame_bgr, bloom_0_100=0.0, halation_0_100=0.0
     return cv2.add(frame_bgr, cv2.subtract(glow_full, prod))
 
 
+_VIGNETTE_FALLOFF_CACHE = {}
+
+
 def _apply_cinematic_vignette(frame_bgr, strength_0_100=0.0, midpoint=0.55):
     """Applies a cached smooth radial vignette shifted slightly upward for vertical 9:16 portraits."""
     s = float(np.clip(strength_0_100, 0.0, 100.0)) / 100.0
@@ -432,21 +446,27 @@ def _apply_cinematic_vignette(frame_bgr, strength_0_100=0.0, midpoint=0.55):
         return frame_bgr
     h, w = frame_bgr.shape[:2]
     mp = float(np.clip(midpoint, 0.25, 0.85))
-    key = (h, w, round(s, 3), round(mp, 2))
+    # Quantize strength to 0.02 steps so animated bw_fade ramps don't thrash the cache
+    s_q = round(s * 50.0) / 50.0
+    key = (h, w, s_q, round(mp, 2))
     vig_u8_3ch = _VIGNETTE_CACHE.get(key)
     if vig_u8_3ch is None:
-        if len(_VIGNETTE_CACHE) > 12:
+        if len(_VIGNETTE_CACHE) >= 4:
             _VIGNETTE_CACHE.clear()
-        cy = 0.44 if h > w else 0.50
-        yy = (np.linspace(0.0, 1.0, h, dtype=np.float32) - cy) / max(1.0 - cy, cy)
-        xx = (np.linspace(0.0, 1.0, w, dtype=np.float32) - 0.5) / 0.5
-        # Soft elliptical radius normalized so corners reach ~1.41
-        r = np.sqrt(xx[None, :] ** 2 + (yy[:, None] * 0.92) ** 2)
-        # Smoothstep falloff starting around midpoint
-        t = np.clip((r - mp) / max(1.42 - mp, 0.25), 0.0, 1.0)
-        falloff = t * t * (3.0 - 2.0 * t)
+        f_key = (h, w, round(mp, 2))
+        falloff = _VIGNETTE_FALLOFF_CACHE.get(f_key)
+        if falloff is None:
+            if len(_VIGNETTE_FALLOFF_CACHE) >= 3:
+                _VIGNETTE_FALLOFF_CACHE.clear()
+            cy = 0.44 if h > w else 0.50
+            yy = (np.linspace(0.0, 1.0, h, dtype=np.float32) - cy) / max(1.0 - cy, cy)
+            xx = (np.linspace(0.0, 1.0, w, dtype=np.float32) - 0.5) / 0.5
+            r = np.sqrt(xx[None, :] ** 2 + (yy[:, None] * 0.92) ** 2)
+            t = np.clip((r - mp) / max(1.42 - mp, 0.25), 0.0, 1.0)
+            falloff = (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+            _VIGNETTE_FALLOFF_CACHE[f_key] = falloff
         # Max corner darkening capped at ~38% at strength=100 so corners never crush to black
-        gain = np.clip(1.0 - (s * 0.38) * falloff, 0.55, 1.0)
+        gain = np.clip(1.0 - (s_q * 0.38) * falloff, 0.55, 1.0)
         vig_u8 = np.clip(np.round(gain * 255.0), 128, 255).astype(np.uint8)
         vig_u8_3ch = np.ascontiguousarray(cv2.merge([vig_u8, vig_u8, vig_u8]))
         _VIGNETTE_CACHE[key] = vig_u8_3ch
@@ -481,7 +501,7 @@ def _get_film_grain_sheets(h, w, strength_0_100):
     sheets = _GRAIN_SHEET_CACHE.get(key)
     if sheets is not None:
         return sheets
-    if len(_GRAIN_SHEET_CACHE) > 8:
+    if len(_GRAIN_SHEET_CACHE) >= 2:
         _GRAIN_SHEET_CACHE.clear()
 
     s = float(np.clip(strength_0_100, 0.0, 100.0)) / 100.0
@@ -526,6 +546,22 @@ def _apply_film_grain_y(y_ch, strength_0_100=0.0, frame_idx=0):
     return cv2.subtract(cv2.add(y_ch, pos_w), neg_w)
 
 
+def merge_color_adjust(global_adjust, clip_adjust):
+    """Merges per-clip `color_adjust` overrides on top of global `color_adjust`.
+    - `clip_adjust is None`: inherits `global_adjust` unchanged.
+    - `clip_adjust == {}`: explicitly clears global grade for this clip.
+    - `clip_adjust` non-empty dict: inherits all global keys and overrides specified keys."""
+    if clip_adjust is None:
+        return global_adjust
+    if isinstance(clip_adjust, dict):
+        if len(clip_adjust) == 0:
+            return {}
+        merged = dict(global_adjust) if isinstance(global_adjust, dict) else {}
+        merged.update(clip_adjust)
+        return merged
+    return global_adjust
+
+
 def has_active_color_adjust(adjust_cfg):
     """Returns True if any color/tone/cinema adjustment parameter is active."""
     if not isinstance(adjust_cfg, dict):
@@ -539,8 +575,8 @@ def has_active_color_adjust(adjust_cfg):
             return True
     if adjust_cfg.get("lut_path") and float(adjust_cfg.get("lut_strength", 100.0) or 0.0) >= 0.5:
         return True
-    sh_rgb, sh_str = _parse_tint_spec(adjust_cfg.get("shadow_tint"), adjust_cfg.get("shadow_tint_strength", 0.0))
-    hi_rgb, hi_str = _parse_tint_spec(adjust_cfg.get("highlight_tint"), adjust_cfg.get("highlight_tint_strength", 0.0))
+    sh_rgb, sh_str = _parse_tint_spec(adjust_cfg.get("shadow_tint"), adjust_cfg.get("shadow_tint_strength"))
+    hi_rgb, hi_str = _parse_tint_spec(adjust_cfg.get("highlight_tint"), adjust_cfg.get("highlight_tint_strength"))
     if (sh_rgb is not None and sh_str >= 0.5) or (hi_rgb is not None and hi_str >= 0.5):
         return True
     if adjust_cfg.get("subject_relight"):
@@ -920,13 +956,10 @@ def _apply_fast_dehaze(frame_bgr, strength_0_100):
     veil_full = cv2.resize(veil_small, (w, h), interpolation=cv2.INTER_LINEAR)
     inv_t_u16 = cv2.resize(np.clip(inv_t_small * 256.0, 256.0, 680.0).astype(np.uint16), (w, h), interpolation=cv2.INTER_LINEAR)
 
-    # Pure uint16 fixed-point multiply + veil subtract (zero float32 3-channel buffers!)
-    scaled = (frame_bgr.astype(np.uint16) * inv_t_u16[:, :, None]) >> 8
-    np.subtract(scaled, veil_full[:, :, None], out=scaled, casting="unsafe")
-    # Clamp underflow (uint16 wrap > 32768 -> 0) and overflow (> 255 -> 255)
-    scaled[scaled > 32768] = 0
-    scaled[scaled > 255] = 255
-    out_u8 = scaled.astype(np.uint8)
+    # Safe int32 fixed-point multiply + veil subtract (eliminates uint16 overflow solarization in highlights)
+    scaled = (frame_bgr.astype(np.int32) * inv_t_u16[:, :, None].astype(np.int32)) >> 8
+    scaled -= veil_full[:, :, None].astype(np.int32)
+    out_u8 = np.clip(scaled, 0, 255).astype(np.uint8)
     return cv2.addWeighted(out_u8, 0.85, frame_bgr, 0.15, 0)
 
 
@@ -958,9 +991,9 @@ def apply_color_adjust(frame_bgr, adjust_cfg, frame_idx=0):
     lut_path = adjust_cfg.get("lut_path", None)
     lut_strength = float(adjust_cfg.get("lut_strength", 100.0) if adjust_cfg.get("lut_strength") is not None else 100.0)
     shadow_tint = adjust_cfg.get("shadow_tint", None)
-    shadow_tint_strength = float(adjust_cfg.get("shadow_tint_strength", 0.0) or 0.0)
+    shadow_tint_strength = float(adjust_cfg["shadow_tint_strength"]) if adjust_cfg.get("shadow_tint_strength") is not None else None
     highlight_tint = adjust_cfg.get("highlight_tint", None)
-    highlight_tint_strength = float(adjust_cfg.get("highlight_tint_strength", 0.0) or 0.0)
+    highlight_tint_strength = float(adjust_cfg["highlight_tint_strength"]) if adjust_cfg.get("highlight_tint_strength") is not None else None
 
     out = frame_bgr
 
@@ -1716,8 +1749,17 @@ def expand_clip_subtitle_cues(clip_cfg, clip_timeline_start_sec, clip_effective_
                 cue["style"] = item["style"]
             if "position" in item:
                 cue["position"] = item["position"]
-            if "words" in item:
-                cue["words"] = item["words"]
+            if "words" in item and isinstance(item["words"], list):
+                shifted_words = []
+                for w_obj in item["words"]:
+                    if isinstance(w_obj, dict):
+                        nw = dict(w_obj)
+                        if "start_sec" in nw:
+                            nw["start_sec"] = round(float(nw["start_sec"]) + clip_timeline_start_sec, 3)
+                        if "end_sec" in nw:
+                            nw["end_sec"] = round(float(nw["end_sec"]) + clip_timeline_start_sec, 3)
+                        shifted_words.append(nw)
+                cue["words"] = shifted_words
             cues.append(cue)
         return cues
 
@@ -1821,11 +1863,9 @@ def build_subtitle_plate(
     rc_val = int(reveal_chars) if reveal_chars is not None else None
     sc_val = bool(show_cursor) if rc_val is not None else False
     cache_key = (w, h, clean_text, style, position, active_word_idx, hl_tuple, y_pct_val, font_key, color_key, size_val, ml_val, rc_val, sc_val)
-    if cache_key in _SUBTITLE_PLATE_CACHE:
-        return _SUBTITLE_PLATE_CACHE[cache_key]
-
-    if len(_SUBTITLE_PLATE_CACHE) > 128:
-        _SUBTITLE_PLATE_CACHE.clear()
+    cached = _plate_cache_get(cache_key)
+    if cached is not None:
+        return cached
 
     pil_rgba = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(pil_rgba)
@@ -1910,6 +1950,32 @@ def build_subtitle_plate(
     pad_x = int(round(32 * scale_ref))
     pad_y = int(round(20 * scale_ref))
     max_box_w = int(w * (0.82 if is_tall_reel else 0.90))
+    # Auto-shrink font size for 1-line subtitles that would overflow pill/frame edges
+    if ml_val == 1 and max_line_w > (max_box_w - pad_x * 2) and font_size > 18:
+        shrink_ratio = max(0.55, (max_box_w - pad_x * 2) / float(max(max_line_w, 1)) * 0.96)
+        new_fs = max(18, int(round(font_size * shrink_ratio)))
+        if new_fs < font_size:
+            font_size = new_fs
+            if resolved_fp and os.path.exists(resolved_fp):
+                try:
+                    font = ImageFont.truetype(resolved_fp, font_size)
+                except Exception:
+                    font = _load_studio_font(font_size, bold=(not is_ed_sub and not is_clean_min), family=("serif" if is_ed_sub else "sans"))
+            else:
+                font = _load_studio_font(font_size, bold=(not is_ed_sub and not is_clean_min), family=("serif" if is_ed_sub else "sans"))
+            font_ed_bold = _load_studio_font(font_size, bold=True, family="serif") if is_ed_sub else font
+            line_metrics = []
+            max_line_w = 0
+            total_text_h = 0
+            for ln in lines:
+                ln_str = " ".join(w_str for _, w_str in ln)
+                bb = draw.textbbox((0, 0), ln_str, font=font)
+                lw = bb[2] - bb[0]
+                lh = bb[3] - bb[1]
+                line_metrics.append((ln, lw, lh, bb[1]))
+                max_line_w = max(max_line_w, lw)
+                total_text_h += lh
+            total_text_h += line_gap * max(len(lines) - 1, 0)
     box_w = min(max_line_w + pad_x * 2, max_box_w)
     box_h = total_text_h + pad_y * 2
 
@@ -2020,13 +2086,22 @@ def build_subtitle_plate(
         cur_y += lh + line_gap
 
     if clean_min_items:
-        sh_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        sh_draw = ImageDraw.Draw(sh_layer)
         sh_off = max(int(round(3 * scale_ref)), 2)
+        blur_r = max(int(round(7 * scale_ref)), 3)
+        pad_sh = blur_r * 3 + sh_off + 12
+        text_left = min(x0, (w - max_line_w) // 2)
+        text_right = max(x0 + box_w, (w + max_line_w) // 2)
+        rx0 = max(0, text_left - pad_sh)
+        ry0 = max(0, y0 - pad_sh)
+        rx1 = min(w, text_right + pad_sh)
+        ry1 = min(h, y0 + box_h + pad_sh)
+        roi_w, roi_h = max(1, rx1 - rx0), max(1, ry1 - ry0)
+        sh_roi = Image.new("RGBA", (roi_w, roi_h), (0, 0, 0, 0))
+        sh_draw = ImageDraw.Draw(sh_roi)
         for cur_x, draw_y, _, _, ln_str, _ in clean_min_items:
-            sh_draw.text((cur_x, draw_y + sh_off), ln_str, font=font, fill=(0, 0, 0, 210))
-        sh_layer = sh_layer.filter(ImageFilter.GaussianBlur(radius=max(int(round(7 * scale_ref)), 3)))
-        pil_rgba = Image.alpha_composite(pil_rgba, sh_layer)
+            sh_draw.text((cur_x - rx0, draw_y - ry0 + sh_off), ln_str, font=font, fill=(0, 0, 0, 210))
+        sh_roi = sh_roi.filter(ImageFilter.GaussianBlur(radius=blur_r))
+        pil_rgba.alpha_composite(sh_roi, (rx0, ry0))
         draw = ImageDraw.Draw(pil_rgba)
         txt_col = (custom_rgba or (250, 249, 246, 255))
         for cur_x, draw_y, item_cur_y, lh, ln_str, draw_cursor_here in clean_min_items:
@@ -2043,7 +2118,7 @@ def build_subtitle_plate(
     bgr = cv2.cvtColor(rgba[:, :, :3], cv2.COLOR_RGB2BGR)
     alpha_f = rgba[:, :, 3].astype(np.float32) / 255.0
     res_tuple = (bgr, alpha_f)
-    _SUBTITLE_PLATE_CACHE[cache_key] = res_tuple
+    _plate_cache_put(cache_key, res_tuple)
     return res_tuple
 
 
@@ -2447,11 +2522,35 @@ def _fit_caption_font(draw, text, max_w, base_px, family="segoe"):
     return font, bbox
 
 
+_HEIF_REGISTERED = False
+
+
 def _open_image_rgba_exif(image_path):
-    """Opens an image via Pillow with EXIF orientation auto-corrected and returns RGBA Image."""
-    with Image.open(image_path) as im:
-        im = ImageOps.exif_transpose(im)
-        return im.convert("RGBA")
+    """Opens an image via Pillow (including iPhone .HEIC/.HEIF) with EXIF orientation auto-corrected."""
+    global _HEIF_REGISTERED
+    ext = os.path.splitext(str(image_path))[1].lower()
+    if ext in (".heic", ".heif") and not _HEIF_REGISTERED:
+        try:
+            import pillow_heif
+            pillow_heif.register_heif_opener()
+            _HEIF_REGISTERED = True
+        except Exception:
+            pass
+    try:
+        with Image.open(image_path) as im:
+            im = ImageOps.exif_transpose(im)
+            return im.convert("RGBA")
+    except Exception:
+        if ext in (".heic", ".heif"):
+            import subprocess
+            from studio_platform import resolve_ffmpeg_exe
+            raw = subprocess.check_output(
+                [resolve_ffmpeg_exe(), "-v", "error", "-i", str(image_path), "-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]
+            )
+            import io
+            with Image.open(io.BytesIO(raw)) as im:
+                return im.convert("RGBA")
+        raise
 
 
 def render_photo_clip_base_frame(image_path, target_w, target_h, fit_mode="smart_crop", focus_xy=None):
@@ -2555,10 +2654,9 @@ def build_image_overlay_plate(
         cr, fmode, round(ar_val, 4) if ar_val else None,
         fstyle, bpx, bcol, round(tilt, 2), cap_txt, caption_font, caption_color, use_shadow,
     )
-    if cache_key in _SUBTITLE_PLATE_CACHE:
-        return _SUBTITLE_PLATE_CACHE[cache_key]
-    if len(_SUBTITLE_PLATE_CACHE) > 96:
-        _SUBTITLE_PLATE_CACHE.clear()
+    cached_img = _plate_cache_get(cache_key)
+    if cached_img is not None:
+        return cached_img
 
     src_im = _open_image_rgba_exif(image_path)
     src_w, src_h = max(src_im.width, 1), max(src_im.height, 1)
@@ -2728,7 +2826,7 @@ def build_image_overlay_plate(
     bgr = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2BGR)
     alpha = (arr[:, :, 3].astype(np.float32) / 255.0)
     plate = (bgr, alpha)
-    _SUBTITLE_PLATE_CACHE[cache_key] = plate
+    _plate_cache_put(cache_key, plate)
     return plate
 
 
@@ -3153,15 +3251,15 @@ def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade
             zB = cv2.warpAffine(fB, M, (w, h), borderMode=cv2.BORDER_REFLECT_101)
             canvas = np.zeros_like(fA)
             if "left" in t:
-                shA = int(w * s)
-                shB = int(-w * (1.0 - s))
+                shA = int(round(w * s))
+                shB = shA - w
                 if shA < w:
                     canvas[:, shA:] = zA[:, :w - shA]
                 if shB + w > 0:
                     canvas[:, :shB + w] = zB[:, -shB:]
             else:  # right
-                shA = int(-w * s)
-                shB = int(w * (1.0 - s))
+                shA = -int(round(w * s))
+                shB = w + shA
                 if shA + w > 0:
                     canvas[:, :shA + w] = zA[:, -shA:]
                 if shB < w:
@@ -3172,30 +3270,6 @@ def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade
                 kx /= max(float(kx.sum()), 1e-6)
                 canvas = cv2.filter2D(canvas, -1, kx.reshape(1, -1))
             out.append(canvas)
-
-        elif t in ("light_leak", "warm_light_leak"):
-            # Filmic 35mm warm optical light leak: S-curve dissolve wrapped in a drifting
-            # two-lobe amber/gold screen-blended flare computed at 1/8 scale for buttery softness.
-            blended = cv2.addWeighted(fA, 1.0 - s, fB, s, 0)
-            env = float(np.sin(p * np.pi) ** 1.25)
-            lw, lh = max(32, w // 8), max(32, h // 8)
-            yy, xx = np.mgrid[0:lh, 0:lw].astype(np.float32)
-            xn = xx / float(max(lw - 1, 1))
-            yn = yy / float(max(lh - 1, 1))
-            # Sweeping primary amber lobe + trailing golden-peach lobe
-            cx1, cy1 = -0.15 + 1.30 * s, 0.35 + 0.15 * np.sin(p * np.pi)
-            cx2, cy2 = -0.35 + 1.25 * s, 0.72 - 0.18 * s
-            g1 = np.exp(-(((xn - cx1) / 0.42) ** 2 + ((yn - cy1) / 0.58) ** 2))
-            g2 = np.exp(-(((xn - cx2) / 0.50) ** 2 + ((yn - cy2) / 0.52) ** 2))
-            leak_small = np.zeros((lh, lw, 3), dtype=np.float32)
-            # BGR warm amber (25, 118, 255) + warm peach-gold (95, 195, 255)
-            leak_small[:, :, 0] = np.clip((g1 * 0.10 + g2 * 0.32) * env * 0.82, 0.0, 1.0)
-            leak_small[:, :, 1] = np.clip((g1 * 0.46 + g2 * 0.68) * env * 0.82, 0.0, 1.0)
-            leak_small[:, :, 2] = np.clip((g1 * 0.96 + g2 * 0.88) * env * 0.85, 0.0, 1.0)
-            leak = cv2.resize(leak_small, (w, h), interpolation=cv2.INTER_LINEAR)
-            base_f = blended.astype(np.float32) * (1.0 / 255.0)
-            screened = 1.0 - (1.0 - base_f) * (1.0 - leak)
-            out.append(np.clip(screened * 255.0, 0, 255).astype(np.uint8))
 
         elif t in ("bw_fade", "bw_dissolve", "color_to_bw"):
             # Cinema B&W color fade transition: Clip A smoothly drains to monochrome, dissolves cleanly

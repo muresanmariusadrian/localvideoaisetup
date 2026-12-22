@@ -3,7 +3,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import tracemalloc
 import unittest
 
 import cv2
@@ -16,7 +15,7 @@ if SCRIPTS_DIR not in sys.path:
 
 from ai_workflow import check_timeline, edit_add_broll, edit_ripple_cut_range
 from audio_engine import SAMPLE_RATE, apply_jl_cuts_to_audio_segments, decode_stereo_pcm
-from broll_engine import BROLL_LAYOUTS, BRollOverlayManager, compute_broll_box
+from broll_engine import BRollOverlayManager
 from media_ingest import get_ffmpeg_exe
 
 
