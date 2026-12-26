@@ -2670,11 +2670,12 @@ def build_studio_schema(presets_dict=None, as_text=False):
     schema = {
         "studio": "local-ai-video-studio",
         "workflow": [
+            "0. reel -i <clip> [--stop-at storyboard]",
             "1. analyze -i <path> --visual -o an.json",
             "2. draft -a an.json -p <preset> -o tl.json",
             "3. edit <batch|add-*|cut-range|*-phrase|reframe|clip|color|audio> -t tl.json",
             "4. check -t tl.json --strict && storyboard -t tl.json",
-            "5. render -t tl.json [--preview|--around <s>]",
+            "5. render -t tl.json [--preview|--cover] | export-otio",
         ],
         "presets": presets,
         "resolutions": ["9:16", "9:16_4k", "4:5", "1:1", "16:9", "4k", "source"],

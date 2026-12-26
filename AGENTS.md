@@ -4,7 +4,7 @@
 
 ## Core Rules
 - **Concise Output**: Keep progress updates and final replies to 2–4 brief bullets (action, export path, QC status). Never dump raw JSON or long prose.
-- **Single Source of Truth**: Follow [.agents/skills/local-ai-video-studio/SKILL.md](.agents/skills/local-ai-video-studio/SKILL.md). Run `.\studio.cmd schema --text` (Windows) or `./studio schema --text` (macOS) for the live CLI/schema cheat sheet; prefer `edit batch --ops` for multi-op edits.
+- **Single Source of Truth**: Follow [.agents/skills/local-ai-video-studio/SKILL.md](.agents/skills/local-ai-video-studio/SKILL.md). Run `.\studio.cmd schema --text` (Windows) or `./studio schema --text` (macOS) for the live CLI/schema cheat sheet; use `reel` for 1-command Reels (`--stop-at storyboard` for review) and `edit batch --ops` for multi-op edits.
 - **On-Demand Sharing (`FAMSHARING`)**: Never upload automatically. Only when explicitly asked, stage the `.mp4` in `<Artifact Directory Path>/browser_sandbox/uploads/` and delegate upload to Google Photos (`https://photos.google.com`, **`FAMSHARING`** album) via the `browser` subagent.
 - **Git Sync**: Remote `https://github.com/muresanmariusadrian/localvideoaisetup` (`main`). Never commit personal media or git-ignored folders (`projects/`, `exports/`, `models/`, `studio_config.json`).
 

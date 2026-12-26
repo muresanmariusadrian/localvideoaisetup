@@ -6,20 +6,18 @@ A **100% local, CLI/JSON-driven AI video editing studio** that turns raw **Sony 
 
 ## Why We Have It
 
-Traditional GUI editors require repetitive manual cutting, subtitling, reframing, and color tweaking on every clip. This studio offloads the entire edit to a fast local Python + OpenCV + FFmpeg pipeline controlled by compact JSON timelines and atomic CLI commands—so either a human or any multimodal AI agent (Gemini, Claude, Codex, Cursor) can direct a full Reel in seconds.
+Traditional GUI editors require repetitive manual cutting, subtitling, reframing, and color tweaking on every clip. This studio offloads the entire edit to a fast local Python + OpenCV + FFmpeg + ONNX/NPU pipeline controlled by compact JSON timelines and atomic CLI commands—so either a human or any multimodal AI agent (Gemini, Claude, Codex, Cursor) can direct a full Reel in seconds.
 
 ---
 
-## Features
+## Key Capabilities
 
-- **One-Shot Analysis & Visual B-Roll Picker**: `analyze` inspects media, detects silence, transcribes Romanian/English speech (`faster-whisper` `large-v3-turbo`), and indexes entire shoot folders into one contact sheet with `tone` (`warm/neutral/cool`), `brightness` (`dark/balanced/bright`), and `motion` (`static/moving`) tags.
-- **Instant Auto-Draft Rough Cuts**: `draft` cuts dead air, alternates lossless 4K focal crops (`1.0× → 1.28×`) to prevent jump cuts, flags/drops retakes (`--drop-retakes`) and Romanian/English blooper chatter (`--drop-bloopers`), and ripple-remaps all subtitles in `<2 ms`.
-- **Transcript-Native & Single-Process Batch Editing**: Edit by quoting spoken words (`cut-phrase`, `zoom-phrase`, `broll-phrase`, `hook-phrase`) or chain multiple edits atomically in one process via `edit batch --ops <json|file|->`.
-- **Dynamic Reframing, Stabilization & Motion Blur**: YuNet face-tracking `reframe` / `auto_reframe` (16:9 → 9:16), Cinema L1 optimal-path `stabilize`, and optical-flow 180° cinema `motion-blur` (available both inside timelines and as standalone one-shot commands).
-- **B-Roll, Picture Overlays, J/L-Cuts & Masking**: Moving video `b_roll[]` over uninterrupted dialogue, smooth `j_cut_sec`/`l_cut_sec` audio overlaps, animated `pictures[]` cards, and feathered multi-clone tripod masking (`clips[].layers[]` + `mask-preview`).
-- **Cinema Color Grade & Curated Transitions**: Lightroom-style tone/color sliders, 3D `.cube` LUTs, bloom/halation/grain, timed B&W fades, HDR tone-mapping, and pro transitions (`dip_to_black`, `crossfade`, `luma_fade`, `focus_rack`, `zoom_in`, `bw_fade`, `whip_pan_right`, `whip_pan_left`).
-- **Studio Voice, Typewriter Questions, Subtitles & Covers**: RNNoise neural voice polish (`ai_studio`, `voice_isolation`, `dji_studio`, `subtle`), on-screen typewriter `questions[]` with auto voice mute + Cherry MX Blue keyboard SFX, 1-line Romanian subtitles (`ă â î ș ț`), and branded Reels covers (`tools/generate_alexandra_cover.py`).
-- **Fast Pre-Flight & Automated Audio/Video QC**: `<50 ms` `check` linter, ~2 s WYSIWYG `storyboard` proxy sheets, hardware-accelerated `--preview` / `--around` renders, and post-render validation checking black frames, exposure jumps, integrated loudness (`LUFS`), and true-peak clipping (`dBTP`).
+- **1-Command Reel Pipeline**: `reel` runs `analyze --visual → draft → check → storyboard → render (instagram_max) + brand cover` in one call (add `--stop-at storyboard` for quick visual approval).
+- **Pure-FFmpeg 10-Bit Single-Pass Fast Path**: Clean cuts without Python-only FX (`rembg`, DIS blur, subtitles, pictures) auto-compile into one FFmpeg `filter_complex`—preserving Sony 10-bit S-Cinetone, skipping `norm_clips` disk churn, and cutting render time & RAM dramatically (`ffmpeg_fast_path.py`).
+- **NPU / GPU Offload**: Auto-selects `VitisAI (XDNA 2 NPU) → DirectML (Radeon 860M) → CoreML (Apple M5 ANE) → CPU` for ONNX matting/vision (`studio_platform.py`), plus optional **AMD Lemonade Server** (`VIDEO_STUDIO_LEMONADE_URL`) and **macOS `mlx-whisper`** for off-CPU transcription.
+- **Natural Cinematic IG Delivery**: IG-hardened `instagram_max` (`libx264` CRF 17, `slow`, `15M`, `aq-mode=3`, `deblock=-1,-1`, `bt709`), two-pass linear `-14 LUFS` `loudnorm` (zero voice pumping), subtle `-54 dB` room-tone continuity during muted questions, auto HDR tone-mapping on iPhone clips & B-roll, and inline QC validation.
+- **Transcript-Native & Batch Editing**: Quote spoken phrases (`cut-phrase`, `zoom-phrase`, `broll-phrase`, `hook-phrase`) or chain atomic edits in one process via `edit batch --ops <json|file|->`.
+- **Pro Motion, Overlays & NLE Handoff**: YuNet `reframe`, Cinema L1 `stabilize`, DIS 180° `motion-blur`, `b_roll[]`, `pictures[]`, `j_cut_sec`/`l_cut_sec`, multi-clone `clips[].layers[]`, unified brand `--cover` (`--cover-top-text` / `--cover-bottom-lines`), and zero-dependency `export-otio` for DaVinci Resolve / Premiere Pro.
 
 ---
 
@@ -31,62 +29,47 @@ Traditional GUI editors require repetitive manual cutting, subtitling, reframing
 ├── requirements.txt                         # Python dependencies
 ├── .agents/skills/local-ai-video-studio/
 │   ├── SKILL.md                             # Compact operational guide for agents
-│   ├── references/                          # presets.json & timeline_schema.md
-│   └── scripts/                             # CLI + engine modules (ai_workflow, audio, color/FX, reframe, stabilize, motion_blur, broll, masking)
-├── tools/                                   # setup_mac.sh, generate_alexandra_cover.py, Windows USB-C Sony auto-ingest scripts
-├── tests/                                   # Automated cross-platform unit & smoke tests
+│   ├── references/                          # presets.json (with `extends`) & timeline_schema.md
+│   └── scripts/                             # CLI + engine modules (ffmpeg_fast_path, ai_workflow, audio, color/FX, reframe, stabilize, motion_blur, broll, masking)
+├── tools/                                   # setup_mac.sh, generate_alexandra_cover.py, Windows USB-C Sony auto-ingest
+├── tests/                                   # Automated cross-platform unit & E2E tests (100 tests)
 ├── projects/                                # Working timeline & analysis JSONs (git-ignored)
-├── exports/                                 # Temporary QC contact sheets, reports & preview slices (git-ignored)
+├── exports/                                 # Temporary QC contact sheets, reports, .otio & slices (git-ignored)
 └── models/                                  # Local Whisper, YuNet, RNNoise, SFX & norm_clips cache (git-ignored; prune via `clean-cache`)
 ```
 
 ---
 
-## Requirements & Dependencies
+## Supported Platforms (Auto-Detected via `studio_platform.py`)
 
-### Supported Platforms (Auto-Detected via `studio_platform.py`)
-
-| OS / Machine | Hardware | Preview Encoder | Default Media Root |
+| OS / Machine | Hardware | Preview / Offload | Default Media Root |
 |---|---|---|---|
-| **Windows** (Lenovo IdeaPad) | Ryzen AI 7 350, Radeon 860M, 32 GB RAM | `h264_amf` | `D:\SonyCamera` |
-| **macOS** (MacBook Air) | Apple M5, 16 GB Unified RAM | `h264_videotoolbox` | `~/SonyCamera` *(or external SSD via `studio_config.json`)* |
+| **Windows** (Lenovo IdeaPad) | Ryzen AI 7 350 (XDNA 2 NPU), Radeon 860M, 32 GB | `h264_amf`, DirectML / VitisAI / Lemonade | `D:\SonyCamera` |
+| **macOS** (MacBook Air) | Apple M5 (ANE), 16 GB Unified RAM | `h264_videotoolbox`, CoreML / `mlx-whisper` | `~/SonyCamera` *(or `studio_config.json`)* |
 
-Final masters always encode with **`libx264`** (`master_max`: CRF 15 `slow`, AAC 320k; `instagram_max`: CRF 17 `medium`, AAC 192k).
-
-### Software Dependencies
-- **Python 3.11–3.14** and **FFmpeg** (with `libx264` & `ebur128`).
-- Python packages ([requirements.txt](requirements.txt)): `numpy`, `opencv-python`, `pillow`, `scipy`, `imageio-ffmpeg`, `faster-whisper`, `onnxruntime`, `rembg`.
-
-### Quick Setup & Verification
-- **Windows**: Run `.\studio.cmd doctor` (verifies Python, FFmpeg, `h264_amf`, and models). Optional USB-C Sony a6700 auto-ingest is registered via `tools/register_sony_ingest_task.ps1`.
-- **macOS**: Clone and run `./tools/setup_mac.sh` (installs Homebrew ARM64 `ffmpeg`, `.venv`, packages, creates `studio_config.json`, and runs `./studio doctor` + tests). Optional brand assets (`models/sfx/mechanical_keyboard_real.wav`, `segoeui.ttf`) can be copied into `models/sfx/` and `~/Library/Fonts/`.
-- **Tests**: Run `python -m unittest discover -s tests -v` anytime to verify the full suite.
+- **Quality Profiles**: `master_max` (archive: `libx264` CRF 15, `slow`, `80M`, L5.1, AAC 320k) | `instagram_max` (IG upload: `libx264` CRF 17, `slow`, `15M`, `aq-mode=3`, L4.1, `bt709`, AAC 192k).
+- **Setup**: Windows `.\studio.cmd doctor` (optional USB-C ingest via `tools/register_sony_ingest_task.ps1`) | macOS `./tools/setup_mac.sh` | Tests `python -m unittest discover -s tests -v`.
 
 ---
 
 ## How to Use It
 
-Use `.\studio.cmd` on Windows or `./studio` on macOS. Run `./studio schema --text` anytime for a compact cheat sheet of all commands, presets, and options.
+Use `.\studio.cmd` on Windows or `./studio` on macOS. Run `./studio schema --text` for a ~300-token live cheat sheet.
 
-1. **Analyze** a raw clip (or a whole shoot folder with `--no-transcribe --visual` for B-roll picking):
-   ```bash
-   ./studio analyze -i "<clip_or_folder>" --visual -o projects/reel_analysis.json
-   ```
-2. **Auto-Draft** a clean rough cut (auto-cuts silences, retakes, and blooper chatter):
-   ```bash
-   ./studio draft -a projects/reel_analysis.json -p alexandra_reel --drop-retakes --drop-bloopers -o projects/reel.json
-   ```
-3. **Refine & Pre-Flight** with single-process batch edits (`--ops` accepts a JSON file, inline JSON string, or `-` for stdin), linter, and 2-second storyboard:
-   ```bash
-   ./studio edit batch -t projects/reel.json --ops ops.json
-   ./studio check -t projects/reel.json --strict
-   ./studio storyboard -t projects/reel.json
-   ```
-4. **Render & Verify QC** (add `--preview` or `--around <sec>` for fast iterations):
-   ```bash
-   ./studio render -t projects/reel.json
-   ```
-   Final exports land in `<MediaRoot>/EditateVideo/<name>.mp4`. Confirm `validation.passed == true`, `audio_clipped == false`, and inspect `exports/<name>_validation_contact_sheet.jpg`.
+- **Fastest (1-Command Reel)**:
+  ```bash
+  ./studio reel -i "<clip.mp4>" -p alexandra_golden_slate --drop-retakes --drop-bloopers --stop-at storyboard
+  ./studio reel -i "<clip.mp4>" -p alexandra_golden_slate --drop-retakes --drop-bloopers --cover --cover-top-text "Top Banner" --cover-bottom-lines "Line 1" "Line 2"
+  ```
+- **Custom Multi-Step Edit**:
+  ```bash
+  ./studio analyze -i "<clip_or_folder>" --visual -o projects/reel_analysis.json
+  ./studio draft -a projects/reel_analysis.json -p alexandra_golden_slate --drop-retakes --drop-bloopers -o projects/reel.json
+  ./studio edit batch -t projects/reel.json --ops ops.json
+  ./studio check -t projects/reel.json --strict
+  ./studio storyboard -t projects/reel.json
+  ./studio render -t projects/reel.json --quality-profile instagram_max --cover
+  ```
+- **DaVinci Resolve / Premiere Handoff**: `./studio export-otio -t projects/reel.json`
 
-### Using with AI Agents
-Point any tool-calling LLM at this repo—agents automatically load [AGENTS.md](AGENTS.md) and [SKILL.md](.agents/skills/local-ai-video-studio/SKILL.md) (with [timeline_schema.md](.agents/skills/local-ai-video-studio/references/timeline_schema.md)) to run the workflow end to end.
+Final exports land in `<MediaRoot>/EditateVideo/<name>.mp4`. Confirm `validation.passed == true`, `audio_clipped == false`, and inspect `exports/<name>_validation_contact_sheet.jpg`.

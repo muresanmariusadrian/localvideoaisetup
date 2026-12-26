@@ -19,7 +19,8 @@ Consumed by `./studio render --timeline <file.json> [--output <out.mp4>]` (do no
 | `audio` | `null` | Music bed: `{path, volume: 0.35, duck_under_video_audio: true}` |
 | `questions` | `[]` | `[{start_sec, end_sec, text}]` → auto Georgia `typewriter_drop` + voice mute + Cherry MX Blue SFX |
 | `subtitles` / `subtitles_from` | `[]` | `[{start_sec, end_sec, text}]` + `subtitle_style`, `subtitle_y_pct`, `subtitle_font`, `subtitle_color`, `subtitle_size`, `subtitle_max_lines` |
-| `audio_mutes` / `sfx_events` / `zoom_moments` | `[]` | Manual overrides (`zoom_moments`: `[{start_sec, end_sec, scale, mode: "smooth"\|"cut"}]`) |
+| `export_cover` / `cover_*` | bool/str | `false` | `export_cover`, `cover_time_sec`, `cover_top_text` (black `+3°` banner), `cover_bottom_lines` (1–2 `#144D2E` green lines) |
+| `audio_mutes` / `sfx_events` / `zoom_moments` | `[]` | Manual overrides (`audio_mutes`: `[{start_sec, end_sec, fade_sec, room_tone_db: -54, hard_zero: false}]`; `zoom_moments`: `[{start_sec, end_sec, scale, mode: "smooth"\|"cut"}]`) |
 | `clips` | *(required)* | Ordered video/photo segments |
 
 ## Clip Object (`clips[]`)
