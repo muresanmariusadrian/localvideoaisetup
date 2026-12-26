@@ -12,9 +12,15 @@ CLI wrapper: `.\studio.cmd` (Windows) or `./studio` (macOS). Run `./studio schem
 - **Paths**: Inputs `<MediaRoot>/{DD_MM_YYYY}/Video/`, timelines `projects/<name>.json`, finals `<MediaRoot>/EditateVideo/<name>.mp4`, QC scratch `exports/`.
 - **Quality**: `master_max` (default archive: x264 CRF 15, `slow`, 80M, AAC 320k). Pass `--quality-profile instagram_max` for IG-hardened upload (x264 CRF 17, `slow`, 15M, `aq-mode=3`, High@L4.1, bt709, AAC 192k, two-pass `-14 LUFS`).
 
-## 3-Step AI Workflow
+## 1-Command Shortcut & 3-Step Workflow
 
-1. **Analyze & Auto-Draft** (local Whisper + FFmpeg silence + visual sheet):
+- **1-Command Reel** (runs `analyze → draft → check → storyboard → render` in one call; use `--stop-at storyboard` for approval):
+  ```bash
+  ./studio reel --input "<clip.mp4>" --preset alexandra_golden_slate --drop-retakes --drop-bloopers --stop-at storyboard
+  ```
+- **Pure-FFmpeg 10-bit Fast Path**: Auto-engaged on clean cuts without Python-only FX (`rembg`, DIS blur, subtitles, pictures) — preserves 10-bit S-Cinetone and skips `norm_clips` (override via `--no-fast-path`).
+
+1. **Analyze & Auto-Draft** (when doing custom multi-clip edits):
    ```bash
    ./studio analyze --input "<clip_or_folder>" --visual --output "projects/<name>_analysis.json"
    ./studio draft --analysis "projects/<name>_analysis.json" --preset alexandra_golden_slate --output "projects/<name>.json"
@@ -40,6 +46,6 @@ CLI wrapper: `.\studio.cmd` (Windows) or `./studio` (macOS). Run `./studio schem
 - **Alexandra Brand Standard (`alexandra_golden_slate`)**:
   - Compare `storyboard` against `models/golden_reference_alexandra.jpg` (when present) and nudge only `brightness`, `temperature`, `tint`, or `highlights` per shoot.
   - Subtitles: `segoe` Regular `#FFFFFF` size `46`, 1 line, `subtitle_y_pct: 49` (`1.16×+` zoom) or `55–59` (`1.0×` wide).
-  - **Cover (MANDATORY for IG Reels)**: *Sub Lupa Farmacistului* style — solid `#0E0E0E` tilted `+3°` top banner + `#144D2E` green bottom banner with white Segoe UI:
-    `tools/generate_alexandra_cover.py --input <video> --timestamp <sec> --output <MediaRoot>/EditateVideo/<name>_cover.jpg --top-text "<Top>" --bottom-lines "<Line 1>" "<Line 2>"` (or pass `--cover` on `render`).
+  - **Cover (MANDATORY for IG Reels)**: *Sub Lupa Farmacistului* style — solid `#0E0E0E` tilted `+3°` top banner + `#144D2E` green bottom banner with white Segoe UI. Pass directly on `render` or `reel`:
+    `--cover --cover-top-text "<Top>" --cover-bottom-lines "<Line 1>" "<Line 2>"` (uses [generate_alexandra_cover.py](../../../tools/generate_alexandra_cover.py)).
 - **Sharing (`FAMSHARING`)**: Manual only when explicitly asked — stage `.mp4` in `<Artifact Directory Path>/browser_sandbox/uploads/` and use the `browser` subagent for Google Photos `FAMSHARING`.

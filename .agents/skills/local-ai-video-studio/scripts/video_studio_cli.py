@@ -1883,8 +1883,52 @@ def mux_master_audio_wav(
     subprocess.run(cmd, check=True, capture_output=True)
 
 
-def export_instagram_cover(video_path, cover_out_path, cover_time_sec=None, cover_title=None):
-    """Extracts a crisp cover frame from `video_path` (with optional hook title overlay) for Instagram Reels/Posts."""
+def export_instagram_cover(
+    video_path,
+    cover_out_path,
+    cover_time_sec=None,
+    cover_title=None,
+    cover_top_text=None,
+    cover_bottom_lines=None,
+):
+    """Extracts a crisp cover frame from `video_path` (with optional hook title overlay or
+    Alexandra brand tilted black + forest-green banners) for Instagram Reels/Posts."""
+    if cover_top_text and cover_bottom_lines:
+        tools_dir = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "..", "..", "..", "tools"))
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from generate_alexandra_cover import generate_cover
+        ts = cover_time_sec
+        if ts is None:
+            # Pick sharpest non-boundary candidate timestamp
+            cap = cv2.VideoCapture(video_path)
+            if cap.isOpened():
+                fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+                total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                best_idx, best_sharp = 0, -1.0
+                for r in (0.12, 0.28, 0.46, 0.64, 0.78):
+                    c_idx = min(max(int(total * r), 0), max(total - 1, 0))
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, c_idx)
+                    ok_c, f_c = cap.read()
+                    if ok_c and f_c is not None:
+                        small_g = cv2.cvtColor(cv2.resize(f_c, (240, 240), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+                        sh = float(cv2.Laplacian(small_g, cv2.CV_64F).var())
+                        if sh > best_sharp:
+                            best_sharp, best_idx = sh, c_idx
+                cap.release()
+                ts = round(best_idx / float(max(fps, 1.0)), 3)
+            else:
+                ts = 0.0
+        lines = [str(x) for x in cover_bottom_lines] if isinstance(cover_bottom_lines, (list, tuple)) else [str(cover_bottom_lines)]
+        generate_cover(
+            input_path=video_path,
+            output_path=cover_out_path,
+            top_text=str(cover_top_text),
+            bottom_lines=lines,
+            timestamp_sec=float(ts),
+        )
+        return cover_out_path if os.path.exists(cover_out_path) else None
+
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return None
@@ -2332,6 +2376,86 @@ def cmd_render(args):
         preset = "veryfast"
     else:
         encoder = resolve_video_encoder(requested_enc)
+
+    # Pure-FFmpeg 10-bit single-pass fast path (zero norm_clips disk churn, zero Python frame pipe!)
+    if not bool(getattr(args, "no_fast_path", False)):
+        from ffmpeg_fast_path import can_use_ffmpeg_fast_path, render_ffmpeg_fast_path
+        fp_ok, _fp_reason = can_use_ffmpeg_fast_path(tl, is_preview=is_preview, is_slice=is_slice)
+        if fp_ok:
+            _emit_progress("render", 20, f"Pure-FFmpeg 10-bit fast path ({encoder})...")
+            fp_res = render_ffmpeg_fast_path(
+                tl=tl,
+                output_path=args.output,
+                target_w=target_w,
+                target_h=target_h,
+                target_fps=target_fps,
+                encoder=encoder,
+                crf=crf,
+                preset=preset,
+                maxrate=maxrate,
+                bufsize=bufsize,
+                level=h264_level,
+                x264_params=q_prof.get("x264_params"),
+                audio_bitrate=audio_bitrate,
+                loudnorm=bool(tl.get("loudnorm", True)),
+                voice_enhance=tl.get("voice_enhance", False),
+            )
+            out_abs = os.path.abspath(args.output)
+            out_stem = os.path.splitext(os.path.basename(out_abs))[0]
+            is_default_export_dir = (
+                os.path.normcase(os.path.dirname(out_abs)) == os.path.normcase(os.path.abspath(DEFAULT_EXPORT_DIR))
+            )
+            cover_path = None
+            cover_top = getattr(args, "cover_top_text", None) or tl.get("cover_top_text")
+            cover_bot = getattr(args, "cover_bottom_lines", None) or tl.get("cover_bottom_lines")
+            cover_ts = getattr(args, "cover_timestamp", None)
+            if cover_ts is None:
+                cover_ts = tl.get("cover_time_sec", None)
+            if bool(tl.get("export_cover", False)) or getattr(args, "cover", False) or (cover_top and cover_bot):
+                cover_out = os.path.splitext(args.output)[0] + "_cover.jpg"
+                cover_path = export_instagram_cover(
+                    args.output,
+                    cover_out,
+                    cover_time_sec=cover_ts,
+                    cover_title=tl.get("cover_title", None),
+                    cover_top_text=cover_top,
+                    cover_bottom_lines=cover_bot,
+                )
+            if is_default_export_dir:
+                os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
+                val_json_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}_validation.json")
+            else:
+                val_json_path = os.path.splitext(args.output)[0] + "_validation.json"
+            _emit_progress("validate", 90, "Running quality check & generating contact sheet...")
+            validation_report = run_validation(args.output, timeline_cfg=tl, output_json_path=val_json_path)
+            t_render_wall = time.perf_counter() - t_wall_start
+            _emit_progress("done", 100, "Fast-path render complete!")
+            os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
+            report_json_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}_render_report.json")
+            summary = {
+                "status": "ok",
+                "render_engine": "ffmpeg_10bit_fast_path",
+                "output_video": out_abs,
+                "exported_srt": None,
+                "exported_cover": os.path.abspath(cover_path) if cover_path else None,
+                "export_quality": export_quality_name,
+                "resolution": f"{target_w}x{target_h}",
+                "fps": target_fps,
+                "duration_sec": fp_res["total_duration_sec"],
+                "render_wall_time_sec": round(t_render_wall, 2),
+                "report_json": report_json_path.replace("\\", "/"),
+                "validation": {
+                    "passed": validation_report.get("passed"),
+                    "contact_sheet_path": validation_report.get("contact_sheet_path"),
+                    "total_frames": validation_report.get("total_frames"),
+                    "metrics": validation_report.get("metrics"),
+                },
+            }
+            with open(report_json_path, "w", encoding="utf-8") as rf:
+                json.dump(summary, rf, indent=2, ensure_ascii=False)
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return
+
     global_color_grade = tl.get("color_grade", None)
     global_color_adjust = tl.get("color_adjust", None)
     global_stabilize = tl.get("stabilize", None)
@@ -2855,13 +2979,20 @@ def cmd_render(args):
         write_srt_file([c for c in subtitle_cues if c.get("text")], srt_export_path)
 
     cover_path = None
-    if (bool(tl.get("export_cover", False)) or getattr(args, "cover", False)) and not is_slice:
+    cover_top = getattr(args, "cover_top_text", None) or tl.get("cover_top_text")
+    cover_bot = getattr(args, "cover_bottom_lines", None) or tl.get("cover_bottom_lines")
+    cover_ts = getattr(args, "cover_timestamp", None)
+    if cover_ts is None:
+        cover_ts = tl.get("cover_time_sec", None)
+    if (bool(tl.get("export_cover", False)) or getattr(args, "cover", False) or (cover_top and cover_bot)) and not is_slice:
         cover_out = os.path.splitext(args.output)[0] + "_cover.jpg"
         cover_path = export_instagram_cover(
             args.output,
             cover_out,
-            cover_time_sec=tl.get("cover_time_sec", None),
+            cover_time_sec=cover_ts,
             cover_title=tl.get("cover_title", None),
+            cover_top_text=cover_top,
+            cover_bottom_lines=cover_bot,
         )
 
     t_render_wall = time.perf_counter() - t_wall_start
@@ -3696,6 +3827,129 @@ def cmd_export_otio(args):
     }, indent=2))
 
 
+def cmd_reel(args):
+    """1-command end-to-end Instagram Reel pipeline:
+    analyze (--visual) -> auto-draft -> check -> storyboard -> render (instagram_max) + optional brand cover."""
+    src_path = os.path.abspath(args.input)
+    if not os.path.exists(src_path):
+        raise FileNotFoundError(f"Input clip not found: {src_path}")
+    stem = os.path.splitext(os.path.basename(src_path))[0] or "reel"
+    os.makedirs("projects", exist_ok=True)
+    os.makedirs(QC_SCRATCH_DIR, exist_ok=True)
+
+    an_path = os.path.abspath(os.path.join("projects", f"{stem}_analysis.json"))
+    tl_path = os.path.abspath(args.timeline or os.path.join("projects", f"{stem}_reel.json"))
+    sb_path = os.path.abspath(os.path.join(QC_SCRATCH_DIR, f"{stem}_storyboard.jpg"))
+
+    # 1. Analyze (inspect + silence + optional Whisper + visual index)
+    meta = inspect_media(src_path, detect_focus=True)
+    silences = []
+    cues = []
+    if meta.get("has_audio") and meta.get("media_type") == "video":
+        silences = detect_audio_silences(src_path, noise_db=-34.0, min_silence_sec=0.45)
+        if not bool(getattr(args, "no_transcribe", False)):
+            tr = transcribe_media_ro(
+                src_path,
+                language=getattr(args, "language", "ro") or "ro",
+                model_size=getattr(args, "model", "large-v3-turbo") or "large-v3-turbo",
+                max_words_per_cue=4,
+                max_chars_per_cue=28,
+                max_lines=1,
+            )
+            cues = tr.get("cues", [])
+            try:
+                from audio_engine import unload_whisper_models
+                unload_whisper_models()
+            except Exception:
+                pass
+
+    vis_sheet = os.path.join(QC_SCRATCH_DIR, f"{stem}_visual_index.jpg")
+    visual_info = build_visual_clip_index(src_path, vis_sheet, num_samples=12)
+    an_doc = {
+        "status": "ok",
+        "media": meta,
+        "silences": silences,
+        "cue_count": len(cues),
+        "cues": cues,
+        "visual": visual_info,
+    }
+    with open(an_path, "w", encoding="utf-8") as f:
+        json.dump(an_doc, f, indent=2, ensure_ascii=False)
+
+    # 2. Auto-Draft
+    focus_xy = (visual_info or {}).get("recommended_focus_xy") or meta.get("auto_focus_xy")
+    timeline, draft_summary = build_auto_draft_timeline(
+        source_path=src_path,
+        duration_sec=float(meta.get("duration_sec") or 0.0),
+        silences=silences,
+        cues=cues,
+        preset=getattr(args, "preset", "alexandra_golden_slate") or "alexandra_golden_slate",
+        auto_cut=not bool(getattr(args, "no_auto_cut", False)),
+        alternate_crops=True,
+        focus_xy=focus_xy,
+        detect_retakes=True,
+        drop_retakes=bool(getattr(args, "drop_retakes", False)),
+        detect_bloopers=True,
+        drop_bloopers=bool(getattr(args, "drop_bloopers", False)),
+    )
+    with open(tl_path, "w", encoding="utf-8") as f:
+        json.dump(timeline, f, indent=2, ensure_ascii=False)
+
+    # 3. Pre-Flight Check
+    ck_report = check_timeline(timeline, resolve_fn=resolve_timeline_presets_and_questions, strict=False)
+    stop_at = str(getattr(args, "stop_at", "render") or "render").strip().lower()
+    if stop_at == "draft":
+        print(json.dumps({
+            "status": "ok",
+            "stopped_at": "draft",
+            "analysis_path": an_path.replace("\\", "/"),
+            "timeline_path": tl_path.replace("\\", "/"),
+            "check_passed": ck_report.get("passed"),
+            "draft": draft_summary,
+        }, indent=2, ensure_ascii=False))
+        return
+
+    # 4. Storyboard
+    sb_res = render_timeline_storyboard(
+        timeline,
+        sb_path,
+        num_frames=8,
+        resolve_fn=resolve_timeline_presets_and_questions,
+        resolve_res_fn=resolve_resolution,
+    )
+    if stop_at == "storyboard":
+        print(json.dumps({
+            "status": "ok",
+            "stopped_at": "storyboard",
+            "analysis_path": an_path.replace("\\", "/"),
+            "timeline_path": tl_path.replace("\\", "/"),
+            "storyboard_path": sb_res.get("storyboard_path"),
+            "best_cover_timestamps": (visual_info or {}).get("best_cover_timestamps", []),
+            "check_passed": ck_report.get("passed"),
+            "clip_count": len(timeline.get("clips") or []),
+            "subtitle_count": len(timeline.get("subtitles") or []),
+        }, indent=2, ensure_ascii=False))
+        return
+
+    # 5. Render (defaults to instagram_max for Reels!)
+    ren_args = argparse.Namespace(
+        timeline=tl_path,
+        output=getattr(args, "output", None),
+        preview=bool(getattr(args, "preview", False)),
+        cover=bool(getattr(args, "cover", False)),
+        cover_top_text=getattr(args, "cover_top_text", None),
+        cover_bottom_lines=getattr(args, "cover_bottom_lines", None),
+        cover_timestamp=getattr(args, "cover_timestamp", None),
+        around=None,
+        window=2.5,
+        quality_profile=getattr(args, "quality_profile", "instagram_max") or "instagram_max",
+        full=False,
+        verbose=False,
+        no_fast_path=bool(getattr(args, "no_fast_path", False)),
+    )
+    cmd_render(ren_args)
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="video_studio_cli",
@@ -3938,6 +4192,10 @@ def build_parser():
     p_ren.add_argument("--output", "-o", default=None, help=f"Output .mp4 path (defaults to {DEFAULT_EXPORT_DIR}/<timeline_name>.mp4)")
     p_ren.add_argument("--preview", action="store_true", help="Fast proxy preview render (50%% resolution, max 30fps)")
     p_ren.add_argument("--cover", action="store_true", help="Also export an Instagram cover thumbnail (_cover.jpg)")
+    p_ren.add_argument("--cover-top-text", default=None, help="Alexandra brand cover: tilted +3 deg black top banner text")
+    p_ren.add_argument("--cover-bottom-lines", nargs="+", default=None, help="Alexandra brand cover: deep green bottom banner lines (1-2 lines)")
+    p_ren.add_argument("--cover-timestamp", type=float, default=None, help="Optional frame timestamp (sec) for cover export")
+    p_ren.add_argument("--no-fast-path", action="store_true", help="Disable pure-FFmpeg 10-bit fast path and force Python FX pipeline")
     p_ren.add_argument("--around", type=float, default=None, help="Fast slice render centered at timestamp in seconds (e.g. --around 8.0)")
     p_ren.add_argument("--window", type=float, default=2.5, help="Total slice window duration in seconds when --around is set (default 2.5)")
     p_ren.add_argument("--verbose", action="store_true", help="Print full verbose telemetry & validation JSON to stdout (saved to exports/<name>_render_report.json either way)")
@@ -4053,6 +4311,28 @@ def build_parser():
     p_ml.add_argument("--compare-jpg", default=None, help="Output 3-panel RAW|MATCHED|REFERENCE comparison JPEG")
     p_ml.add_argument("--title", default=None, help="LUT title")
     p_ml.set_defaults(func=cmd_match_look)
+
+    # reel (1-command end-to-end Instagram Reel workflow)
+    p_reel = sub.add_parser("reel", help="1-command Reel pipeline: analyze -> draft -> check -> storyboard -> render (instagram_max)")
+    p_reel.add_argument("--input", "-i", required=True, help="Raw Sony/iPhone video clip")
+    p_reel.add_argument("--preset", "-p", default="alexandra_golden_slate", help="Studio preset (default: alexandra_golden_slate)")
+    p_reel.add_argument("--timeline", "-t", default=None, help="Optional timeline JSON output path (default projects/<stem>_reel.json)")
+    p_reel.add_argument("--output", "-o", default=None, help=f"Optional output .mp4 path (default {DEFAULT_EXPORT_DIR}/<stem>_reel.mp4)")
+    p_reel.add_argument("--stop-at", default="render", choices=["draft", "storyboard", "render"], help="Stop early for review (default: render)")
+    p_reel.add_argument("--quality-profile", default="instagram_max", choices=list(EXPORT_QUALITY_PROFILES.keys()), help="Export profile (default: instagram_max)")
+    p_reel.add_argument("--no-transcribe", action="store_true", help="Skip Whisper transcription (silent B-roll)")
+    p_reel.add_argument("--no-auto-cut", action="store_true", help="Keep full clip without cutting silences")
+    p_reel.add_argument("--drop-retakes", action="store_true", help="Auto-drop false-start retakes")
+    p_reel.add_argument("--drop-bloopers", action="store_true", help="Auto-drop setup/wrap-up blooper chatter")
+    p_reel.add_argument("--language", "-l", default="ro", help="Whisper language (default: ro)")
+    p_reel.add_argument("--model", "-m", default="large-v3-turbo", help="Whisper model size")
+    p_reel.add_argument("--preview", action="store_true", help="50%% hardware preview render")
+    p_reel.add_argument("--cover", action="store_true", help="Also export Instagram cover (_cover.jpg)")
+    p_reel.add_argument("--cover-top-text", default=None, help="Brand cover black tilted +3 deg top banner text")
+    p_reel.add_argument("--cover-bottom-lines", nargs="+", default=None, help="Brand cover deep green bottom banner lines")
+    p_reel.add_argument("--cover-timestamp", type=float, default=None, help="Optional cover timestamp (sec)")
+    p_reel.add_argument("--no-fast-path", action="store_true", help="Force Python FX pipeline")
+    p_reel.set_defaults(func=cmd_reel)
 
     # export-otio
     p_otio = sub.add_parser("export-otio", help="Export a timeline JSON to OpenTimelineIO (.otio) for DaVinci Resolve / Premiere Pro")

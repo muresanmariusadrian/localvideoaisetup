@@ -639,11 +639,15 @@ def build_timeline_master_audio(
             has_clip_audio = True
 
     # 1b. Apply smooth raised-cosine voice mutes (e.g. muting off-camera interviewer questions)
+    #     Blends a subtle -54 dB warm room-tone floor inside muted windows so headphones never hear an abrupt vacuum.
     if has_clip_audio and audio_mutes:
+        rng_rt = np.random.default_rng(4207)
         for m in audio_mutes:
             m_start = max(0.0, float(m.get("start_sec", 0.0)))
             m_end = min(total_duration_sec, float(m.get("end_sec", m_start)))
             m_fade = max(0.015, float(m.get("fade_sec", 0.08)))
+            hard_zero = bool(m.get("hard_zero", False))
+            rt_db = float(m.get("room_tone_db", -54.0) if m.get("room_tone_db") is not None else -54.0)
             if m_end <= m_start:
                 continue
             i0 = max(0, int(round(m_start * SAMPLE_RATE)))
@@ -656,13 +660,26 @@ def build_timeline_master_audio(
                 c_dn = np.cos(np.linspace(0.0, np.pi * 0.5, f_dn_end - f_dn_start, dtype=np.float32)) ** 2
                 voice_l[f_dn_start:f_dn_end] *= c_dn
                 voice_r[f_dn_start:f_dn_end] *= c_dn
-            # Zero interior
+            # Interior: silent or subtle warm room-tone bed
             z0 = f_dn_end
             f_up_end = min(total_samples, i1 + fn // 2)
             f_up_start = max(z0, f_up_end - fn)
             if f_up_start > z0:
-                voice_l[z0:f_up_start] = 0.0
-                voice_r[z0:f_up_start] = 0.0
+                if hard_zero or rt_db <= -80.0:
+                    voice_l[z0:f_up_start] = 0.0
+                    voice_r[z0:f_up_start] = 0.0
+                else:
+                    n_rt = f_up_start - z0
+                    rt_amp = float(10.0 ** (rt_db / 20.0))
+                    # Gentle 1-pole low-passed pink-ish room tone (~250 Hz rolloff)
+                    raw_n = rng_rt.standard_normal(n_rt).astype(np.float32)
+                    k_lp = np.ones(16, dtype=np.float32) / 16.0
+                    warm = np.convolve(raw_n, k_lp, mode="same")
+                    std_w = float(np.std(warm))
+                    if std_w > 1e-6:
+                        warm *= (rt_amp / std_w)
+                    voice_l[z0:f_up_start] = warm
+                    voice_r[z0:f_up_start] = warm
             # Fade back up out of mute
             if f_up_end > f_up_start:
                 c_up = np.sin(np.linspace(0.0, np.pi * 0.5, f_up_end - f_up_start, dtype=np.float32)) ** 2
