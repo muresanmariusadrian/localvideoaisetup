@@ -900,6 +900,96 @@ def parse_srt_file(srt_path):
     return cues
 
 
+def _transcribe_via_mlx_whisper(wav_path, language, model_size, ro_prompt):
+    """macOS Apple Silicon accelerated Whisper via mlx_whisper (Metal / Unified Memory)."""
+    try:
+        import mlx_whisper
+        repo_map = {
+            "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+            "large-v3": "mlx-community/whisper-large-v3-mlx",
+            "medium": "mlx-community/whisper-medium-mlx",
+            "small": "mlx-community/whisper-small-mlx",
+            "base": "mlx-community/whisper-base-mlx",
+        }
+        hf_repo = repo_map.get(str(model_size), str(model_size))
+        res = mlx_whisper.transcribe(
+            wav_path,
+            path_or_hf_repo=hf_repo,
+            language=language if language != "auto" else None,
+            initial_prompt=ro_prompt,
+            word_timestamps=True,
+        )
+        segs = []
+        for s in (res.get("segments") or []):
+            w_list = [
+                type("W", (), {"word": w.get("word", ""), "start": w.get("start", s.get("start", 0.0)), "end": w.get("end", s.get("end", 0.0))})()
+                for w in (s.get("words") or [])
+            ]
+            segs.append(type("S", (), {"text": s.get("text", ""), "start": s.get("start", 0.0), "end": s.get("end", 0.0), "words": w_list})())
+        return (segs, res.get("language") or language) if segs else None
+    except Exception:
+        return None
+
+
+def _transcribe_via_lemonade_api(wav_path, language, model_size, ro_prompt):
+    """Windows AMD Ryzen AI XDNA 2 NPU Whisper via local Lemonade Server OpenAI-compatible API."""
+    from studio_platform import get_lemonade_url
+    base_url = get_lemonade_url()
+    if not base_url:
+        return None
+    try:
+        import json as _json
+        import urllib.request
+        import uuid
+        boundary = f"----VStudio{uuid.uuid4().hex}"
+        with open(wav_path, "rb") as f:
+            wav_bytes = f.read()
+        parts = []
+        def _field(name, val):
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n".encode("utf-8"))
+        _field("model", f"Whisper-{model_size}" if not str(model_size).lower().startswith("whisper") else str(model_size))
+        if language and language != "auto":
+            _field("language", language)
+        if ro_prompt:
+            _field("prompt", ro_prompt)
+        _field("response_format", "verbose_json")
+        _field("timestamp_granularities[]", "word")
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n".encode("utf-8")
+            + wav_bytes + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(parts)
+        req = urllib.request.Request(
+            f"{base_url}/v1/audio/transcriptions",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = _json.loads(resp.read().decode("utf-8", errors="replace"))
+        words_top = data.get("words") or []
+        segs = []
+        if data.get("segments"):
+            for s in data["segments"]:
+                w_list = [
+                    type("W", (), {"word": w.get("word", ""), "start": w.get("start", s.get("start", 0.0)), "end": w.get("end", s.get("end", 0.0))})()
+                    for w in (s.get("words") or [])
+                ]
+                segs.append(type("S", (), {"text": s.get("text", ""), "start": s.get("start", 0.0), "end": s.get("end", 0.0), "words": w_list})())
+        elif words_top:
+            w_list = [
+                type("W", (), {"word": w.get("word", ""), "start": w.get("start", 0.0), "end": w.get("end", 0.0)})()
+                for w in words_top
+            ]
+            segs.append(type("S", (), {"text": data.get("text", ""), "start": words_top[0].get("start", 0.0), "end": words_top[-1].get("end", 0.0), "words": w_list})())
+        if not segs:
+            return None
+        return segs, data.get("language") or language
+    except Exception:
+        return None
+
+
 def _get_whisper_model(model_size="large-v3-turbo"):
     global _WHISPER_MODELS
     if model_size not in _WHISPER_MODELS:
@@ -1016,17 +1106,34 @@ def transcribe_media_ro(
         if audio_np.size < 1600:
             return {"language": language, "cues": [], "full_text": "", "note": "Audio clip too short"}
 
-        model = _get_whisper_model(model_size=model_size)
         ro_prompt = "Transcriere exactă în limba română, cu diacritice corecte: ă, â, î, ș, ț." if language == "ro" else None
-        segments, info = model.transcribe(
-            audio_np,
-            language=language if language != "auto" else None,
-            initial_prompt=ro_prompt,
-            beam_size=3,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 350, "threshold": 0.35},
-            word_timestamps=True,
-        )
+        segments = None
+        info = None
+        # 1. Try Windows AMD XDNA 2 NPU via local Lemonade Server (when configured)
+        lem_res = _transcribe_via_lemonade_api(wav_path, language, model_size, ro_prompt)
+        if lem_res is not None:
+            segments, det_lang = lem_res
+            info = type("Info", (), {"language": det_lang})()
+        # 2. Try macOS Apple Silicon MLX Whisper (Metal / Unified Memory)
+        if segments is None:
+            from studio_platform import IS_MACOS
+            if IS_MACOS:
+                mlx_res = _transcribe_via_mlx_whisper(wav_path, language, model_size, ro_prompt)
+                if mlx_res is not None:
+                    segments, det_lang = mlx_res
+                    info = type("Info", (), {"language": det_lang})()
+        # 3. Universal local fallback: faster-whisper (INT8 CPU)
+        if segments is None:
+            model = _get_whisper_model(model_size=model_size)
+            segments, info = model.transcribe(
+                audio_np,
+                language=language if language != "auto" else None,
+                initial_prompt=ro_prompt,
+                beam_size=3,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 350, "threshold": 0.35},
+                word_timestamps=True,
+            )
 
         cues = []
         full_parts = []

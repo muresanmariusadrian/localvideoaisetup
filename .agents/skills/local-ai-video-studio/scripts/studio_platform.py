@@ -213,6 +213,57 @@ def get_studio_font_candidates(bold=True, family="sans"):
     return out
 
 
+_ONNX_PROVIDERS_CACHE = None
+
+
+def get_onnx_providers(prefer_npu=True):
+    """Returns the optimal ordered ONNX Runtime ExecutionProvider list available on this machine.
+    - Windows (Ryzen AI 7 350 / Radeon 860M): VitisAI (XDNA 2 NPU) -> DirectML (iGPU) -> CPU
+    - macOS (Apple M5 / ANE): CoreML (Neural Engine) -> CPU
+    - Other: CUDA -> ROCm -> CPU
+    """
+    global _ONNX_PROVIDERS_CACHE
+    if _ONNX_PROVIDERS_CACHE is not None:
+        return list(_ONNX_PROVIDERS_CACHE)
+    try:
+        import onnxruntime as ort
+        avail = list(ort.get_available_providers() or [])
+    except Exception:
+        avail = []
+    if IS_WINDOWS:
+        order = (
+            ["VitisAIExecutionProvider", "DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+            if prefer_npu
+            else ["DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider"]
+        )
+    elif IS_MACOS:
+        order = ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    else:
+        order = ["CUDAExecutionProvider", "ROCMExecutionProvider", "CPUExecutionProvider"]
+    chosen = [p for p in order if p in avail]
+    if "CPUExecutionProvider" not in chosen:
+        chosen.append("CPUExecutionProvider")
+    _ONNX_PROVIDERS_CACHE = chosen
+    return list(chosen)
+
+
+def get_lemonade_url():
+    """Optional local AMD Lemonade Server URL (e.g. http://localhost:8000) for XDNA 2 NPU Whisper."""
+    url = str(os.environ.get("VIDEO_STUDIO_LEMONADE_URL") or _CFG.get("lemonade_url") or "").strip().rstrip("/")
+    return url or None
+
+
+def get_preferred_whisper_backend():
+    """Returns the fastest available local Whisper backend for this OS/hardware."""
+    if get_lemonade_url():
+        return "lemonade_npu_api"
+    if IS_MACOS:
+        import importlib.util
+        if importlib.util.find_spec("mlx_whisper") is not None:
+            return "mlx_whisper"
+    return "faster_whisper_cpu"
+
+
 def get_platform_summary():
     """Returns a compact diagnostic dictionary for `doctor` and logging."""
     return {
@@ -226,5 +277,7 @@ def get_platform_summary():
         "models_dir": MODEL_CACHE_DIR,
         "qc_scratch_dir": QC_SCRATCH_DIR,
         "preferred_hw_encoder": PREFERRED_HW_ENCODER,
+        "onnx_providers": get_onnx_providers(),
+        "whisper_backend": get_preferred_whisper_backend(),
         "config_file_loaded": os.path.isfile(STUDIO_CONFIG_PATH),
     }

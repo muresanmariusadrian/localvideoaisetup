@@ -215,7 +215,35 @@ class _ActiveBRollStream:
         if not self.path or not os.path.exists(self.path):
             self._closed_permanently = True
             return
-        cap = cv2.VideoCapture(self.path)
+        open_path = self.path
+        try:
+            meta = inspect_media(self.path, detect_focus=False)
+            if meta.get("is_hdr"):
+                import hashlib
+                from media_ingest import normalize_video_clip
+                from studio_platform import MODEL_CACHE_DIR
+                st = os.stat(self.path)
+                target_fps = int(round(meta.get("fps") or 25))
+                sig = (
+                    f"broll_hdr|{os.path.abspath(self.path)}|{st.st_size}|{int(st.st_mtime)}|"
+                    f"{self.box_w}x{self.box_h}|{self.fit_mode}|{self.focus_xy}|{target_fps}"
+                )
+                h_key = hashlib.md5(sig.encode("utf-8")).hexdigest()[:16]
+                norm_dir = os.path.join(MODEL_CACHE_DIR, "norm_clips")
+                os.makedirs(norm_dir, exist_ok=True)
+                sdr_path = os.path.join(norm_dir, f"broll_sdr_{h_key}.mp4")
+                open_path = normalize_video_clip(
+                    self.path,
+                    sdr_path,
+                    self.box_w,
+                    self.box_h,
+                    target_fps=target_fps,
+                    fit_mode=self.fit_mode,
+                    focus_xy=self.focus_xy,
+                )
+        except Exception:
+            open_path = self.path
+        cap = cv2.VideoCapture(open_path)
         if not cap.isOpened():
             self._closed_permanently = True
             return

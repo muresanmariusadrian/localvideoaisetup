@@ -681,7 +681,7 @@ def extract_ai_subject_matte_video(
     sess = None
     remove_fn = None
     if n_active > 0:
-        from studio_platform import MODEL_CACHE_DIR
+        from studio_platform import MODEL_CACHE_DIR, get_onnx_providers
         os.environ.setdefault("U2NET_HOME", os.path.join(MODEL_CACHE_DIR, "rembg"))
         try:
             from rembg import remove as remove_fn, new_session
@@ -689,7 +689,10 @@ def extract_ai_subject_matte_video(
             raise RuntimeError(
                 "AI subject matting requires 'rembg' (`pip install rembg onnxruntime`)."
             ) from exc
-        sess = new_session(model_name)
+        try:
+            sess = new_session(model_name, providers=get_onnx_providers())
+        except TypeError:
+            sess = new_session(model_name)
 
     k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))

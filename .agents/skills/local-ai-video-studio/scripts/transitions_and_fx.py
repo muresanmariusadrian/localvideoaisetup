@@ -495,7 +495,7 @@ def _get_film_grain_bank():
 
 
 def _get_film_grain_sheets(h, w, strength_0_100):
-    """Lazily builds and caches 4 pre-tiled (h+128, w+128) positive/negative uint8 grain sheets
+    """Lazily builds and caches 2 pre-tiled (h+128, w+128) positive/negative uint8 grain sheets
     for zero-copy O(1) per-frame slicing + OpenCV SIMD cv2.add/cv2.subtract."""
     key = (h, w, round(float(strength_0_100), 1))
     sheets = _GRAIN_SHEET_CACHE.get(key)
@@ -510,7 +510,7 @@ def _get_film_grain_sheets(h, w, strength_0_100):
     reps_y = (th + 255) // 256
     reps_x = (tw + 255) // 256
     sheets = []
-    for idx in range(4):
+    for idx in range(2):
         tile_scaled = np.round(bank[idx].astype(np.float32) * s).astype(np.int16)
         tiled = np.tile(tile_scaled, (reps_y, reps_x))[:th, :tw]
         pos_u8 = np.ascontiguousarray(np.clip(tiled, 0, 255).astype(np.uint8))
@@ -529,7 +529,7 @@ def _apply_film_grain_y(y_ch, strength_0_100=0.0, frame_idx=0):
     h, w = y_ch.shape
     sheets = _get_film_grain_sheets(h, w, strength_0_100)
     f_idx = int(frame_idx)
-    pos_sheet, neg_sheet = sheets[f_idx & 3]
+    pos_sheet, neg_sheet = sheets[f_idx & 1]
     # Deterministic per-frame O(1) view slice (zero copy, zero allocation!)
     dy = (f_idx * 53 + 17) & 127
     dx = (f_idx * 97 + 31) & 127
@@ -684,7 +684,11 @@ def _get_ai_subject_mask(
         sess = _SUBJECT_RELIGHT_REMBG_SESSIONS.get(model_name)
         if sess is None:
             from rembg import new_session
-            sess = new_session(model_name)
+            from studio_platform import get_onnx_providers
+            try:
+                sess = new_session(model_name, providers=get_onnx_providers())
+            except TypeError:
+                sess = new_session(model_name)
             _SUBJECT_RELIGHT_REMBG_SESSIONS[model_name] = sess
         from rembg import remove
         sw = max(160, int(infer_width or 320))
@@ -717,6 +721,12 @@ def _get_ai_subject_mask(
         }
         return m_full
     return state["mask_full"]
+
+
+def unload_subject_relight_cache():
+    """Frees cached full-resolution AI subject relight masks & rembg sessions after render."""
+    _SUBJECT_RELIGHT_AI_STATE.clear()
+    _SUBJECT_RELIGHT_REMBG_SESSIONS.clear()
 
 
 def _get_slate_bg_lut(bg_darken, bg_tint_str, bg_tint_rgb, pure_tint_only=False):
@@ -2126,8 +2136,22 @@ _FACE_CASCADE = None
 
 
 def detect_face_center_norm(frame_bgr, fallback_xy=(0.5, 0.38)):
-    """Detects the primary face center as normalized (fx, fy) in [0..1] for 1.3x emphasis zoom."""
+    """Detects the primary face center as normalized (fx, fy) in [0..1] for 1.3x emphasis zoom.
+    Prefers YuNet ONNX when cached, falling back cleanly to OpenCV Haar Cascade."""
     global _FACE_CASCADE
+    try:
+        from auto_reframe import _create_yunet_detector, detect_primary_face_norm
+        h, w = frame_bgr.shape[:2]
+        scale = min(1.0, 320.0 / float(max(w, h, 1)))
+        sw, sh = max(int(round(w * scale)), 64), max(int(round(h * scale)), 64)
+        det = _create_yunet_detector(sw, sh, allow_download=False)
+        if det is not None:
+            small = frame_bgr if (sw == w and sh == h) else cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+            xy = detect_primary_face_norm(small, yunet_detector=det, headroom_y_offset=0.0)
+            if xy is not None:
+                return (round(float(np.clip(xy[0], 0.15, 0.85)), 3), round(float(np.clip(xy[1], 0.15, 0.85)), 3))
+    except Exception:
+        pass
     try:
         if _FACE_CASCADE is None:
             xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
@@ -3208,9 +3232,8 @@ def render_transition_frames(frames_tail_a, frames_head_b, trans_type="crossfade
             b_mix = smootherstep(float(np.clip((p - 0.22) / 0.66, 0.0, 1.0)))
             blended = cv2.addWeighted(wA, 1.0 - b_mix, wB, b_mix, 0)
             env = float(np.sin(p * np.pi))
-            k = int(round(env * 4.5)) * 2 + 1
-            if k >= 3:
-                blended = cv2.GaussianBlur(blended, (k, k), 0)
+            if env > 0.12:
+                blended = radial_blur(blended, strength=0.042 * env, steps=5)
             out.append(blended)
 
         elif t == "dip_to_black":

@@ -23,6 +23,7 @@ from studio_platform import (
     PREFERRED_HW_ENCODER,
     HW_ENCODER_LABEL,
     get_platform_summary,
+    get_onnx_providers,
     resolve_font_path,
 )
 from media_ingest import (
@@ -263,16 +264,51 @@ def cmd_clean_cache(args):
 
 
 def load_studio_presets():
-    """Loads named timeline presets from references/presets.json."""
-    if os.path.exists(PRESETS_JSON_PATH):
-        try:
-            with open(PRESETS_JSON_PATH, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        except Exception:
-            pass
-    return {}
+    """Loads named timeline presets from references/presets.json, resolving `extends` inheritance."""
+    if not os.path.exists(PRESETS_JSON_PATH):
+        return {}
+    try:
+        with open(PRESETS_JSON_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    resolved = {}
+
+    def _resolve(name, seen):
+        if name in resolved:
+            return resolved[name]
+        cfg = raw.get(name)
+        if not isinstance(cfg, dict):
+            return {}
+        parent_name = str(cfg.get("extends") or "").strip()
+        if parent_name and parent_name in raw and parent_name not in seen:
+            base = copy.deepcopy(_resolve(parent_name, seen | {name}))
+        else:
+            base = {}
+        replace_ca = bool(cfg.get("replace_color_adjust", False))
+        for k, v in cfg.items():
+            if k in ("extends", "replace_color_adjust"):
+                continue
+            if k == "color_adjust" and not replace_ca and isinstance(v, dict) and isinstance(base.get("color_adjust"), dict):
+                merged_ca = copy.deepcopy(base["color_adjust"])
+                merged_ca.update(v)
+                base["color_adjust"] = merged_ca
+            elif k == "question_defaults" and isinstance(v, dict) and isinstance(base.get("question_defaults"), dict):
+                merged_qd = copy.deepcopy(base["question_defaults"])
+                merged_qd.update(v)
+                base["question_defaults"] = merged_qd
+            else:
+                base[k] = copy.deepcopy(v)
+        resolved[name] = base
+        return base
+
+    for k in raw:
+        if not str(k).startswith("_"):
+            _resolve(k, {k})
+    return resolved
 
 
 def resolve_timeline_presets_and_questions(raw_tl):
@@ -1076,14 +1112,15 @@ EXPORT_QUALITY_PROFILES = {
         "audio_bitrate": "320k",
     },
     "instagram_max": {
-        "label": "Instagram Max Quality (x264 CRF 17, medium, max 18M, AAC 192k)",
+        "label": "Instagram Max Quality (x264 CRF 17, slow, max 15M, aq-mode=3, AAC 192k)",
         "encoder": "libx264",
         "crf": 17,
-        "preset": "medium",
-        "maxrate": "18M",
-        "bufsize": "36M",
+        "preset": "slow",
+        "maxrate": "15M",
+        "bufsize": "30M",
         "level": "4.1",
         "audio_bitrate": "192k",
+        "x264_params": "colorprim=bt709:transfer=bt709:colormatrix=bt709:aq-mode=3:aq-strength=0.9:deblock=-1,-1",
     },
 }
 
@@ -1128,6 +1165,9 @@ class FFmpegFramePipe:
         maxrate="80M",
         bufsize="160M",
         level="5.1",
+        x264_params=None,
+        expected_frames=None,
+        collect_qc=True,
     ):
         self.output_path = output_path
         self.width = width
@@ -1135,6 +1175,23 @@ class FFmpegFramePipe:
         self.fps = fps
         self.encoder = resolve_video_encoder(encoder)
         self.frame_count = 0
+        self._collect_qc = bool(collect_qc)
+        self._qc_step = 1 if (not expected_frames or expected_frames <= 1800) else max(1, int(expected_frames) // 900)
+        self._qc_luma_means = []
+        self._qc_sharpness = []
+        self._qc_black_frames = []
+        self._qc_overexposed_frames = []
+        self._qc_abrupt_jumps = []
+        self._qc_prev_luma = None
+        is_vert = height >= width
+        self._qc_thumb_w = 270 if is_vert else 400
+        self._qc_thumb_h = int(round(self._qc_thumb_w * (height / float(max(width, 1)))))
+        self._qc_thumbs = []
+        if expected_frames and expected_frames > 0:
+            n_th = min(12, max(int(expected_frames), 1))
+            self._qc_sample_set = set(np.linspace(0, max(int(expected_frames) - 1, 0), n_th, dtype=int).tolist())
+        else:
+            self._qc_sample_set = None
         ffmpeg_exe = get_ffmpeg_exe()
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
@@ -1203,7 +1260,7 @@ class FFmpegFramePipe:
                 "-color_primaries", "bt709",
                 "-color_trc", "bt709",
                 "-colorspace", "bt709",
-                "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+                "-x264-params", str(x264_params or "colorprim=bt709:transfer=bt709:colormatrix=bt709"),
                 "-movflags", "+faststart",
                 output_path,
             ]
@@ -1214,8 +1271,52 @@ class FFmpegFramePipe:
         if frame_bgr.shape[1] != self.width or frame_bgr.shape[0] != self.height:
             interp = cv2.INTER_AREA if (frame_bgr.shape[1] > self.width or frame_bgr.shape[0] > self.height) else cv2.INTER_LANCZOS4
             frame_bgr = cv2.resize(frame_bgr, (self.width, self.height), interpolation=interp)
+        idx = self.frame_count
+        if self._collect_qc:
+            if idx % self._qc_step == 0:
+                small = cv2.resize(frame_bgr, (160, 90), interpolation=cv2.INTER_AREA)
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                mean_l = float(np.mean(gray))
+                lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                t_sec = round(idx / float(max(self.fps, 1.0)), 3)
+                self._qc_luma_means.append(mean_l)
+                self._qc_sharpness.append(lap_var)
+                if mean_l < 4.0:
+                    self._qc_black_frames.append({"frame": idx, "time_sec": t_sec, "luma": round(mean_l, 2)})
+                if mean_l > 250.0:
+                    self._qc_overexposed_frames.append({"frame": idx, "time_sec": t_sec, "luma": round(mean_l, 2)})
+                if self._qc_prev_luma is not None and abs(mean_l - self._qc_prev_luma) > 65.0:
+                    self._qc_abrupt_jumps.append({"frame": idx, "time_sec": t_sec, "delta_luma": round(abs(mean_l - self._qc_prev_luma), 2)})
+                self._qc_prev_luma = mean_l
+            take_thumb = (
+                (self._qc_sample_set is not None and idx in self._qc_sample_set)
+                or (self._qc_sample_set is None and len(self._qc_thumbs) < 12 and idx % max(1, int(self.fps)) == 0)
+            )
+            if take_thumb:
+                th = cv2.resize(frame_bgr, (self._qc_thumb_w, self._qc_thumb_h), interpolation=cv2.INTER_AREA)
+                t_sec = idx / float(max(self.fps, 1.0))
+                cv2.rectangle(th, (0, 0), (self._qc_thumb_w, 34), (18, 18, 18), -1)
+                cv2.putText(th, f"F:{idx} | {t_sec:.2f}s", (8, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 255, 160), 1, cv2.LINE_AA)
+                cv2.rectangle(th, (0, 0), (self._qc_thumb_w - 1, self._qc_thumb_h - 1), (70, 70, 70), 1)
+                self._qc_thumbs.append(th)
         self.proc.stdin.write(memoryview(np.ascontiguousarray(frame_bgr)))
         self.frame_count += 1
+
+    def get_qc_summary(self):
+        if not self._collect_qc or self.frame_count <= 0:
+            return None
+        return {
+            "total_frames": self.frame_count,
+            "fps": float(self.fps),
+            "thumb_w": self._qc_thumb_w,
+            "thumb_h": self._qc_thumb_h,
+            "thumbs": self._qc_thumbs,
+            "luma_means": self._qc_luma_means,
+            "sharpness_vals": self._qc_sharpness,
+            "black_frames": self._qc_black_frames,
+            "overexposed_frames": self._qc_overexposed_frames,
+            "abrupt_jumps": self._qc_abrupt_jumps,
+        }
 
     def close(self):
         try:
@@ -1690,6 +1791,39 @@ def prepare_clip_stream(
     return meta, norm_path, total_v_frames, _video_gen()
 
 
+def _measure_loudnorm_pass1(ffmpeg_exe, master_wav_path, total_duration_sec, pre_af_chain=None):
+    """Runs FFmpeg EBU R128 loudnorm Pass 1 to extract exact linear-mode calibration stats."""
+    af_list = []
+    if pre_af_chain:
+        af_list.append(pre_af_chain)
+    af_list.append("loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json")
+    cmd = [
+        ffmpeg_exe, "-hide_banner", "-y",
+        "-i", master_wav_path,
+        "-t", f"{total_duration_sec:.3f}",
+        "-af", ",".join(af_list),
+        "-f", "null", "-",
+    ]
+    try:
+        ln_timeout = max(60, int(float(total_duration_sec or 0.0) * 1.5) + 30)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=ln_timeout)
+        stderr = res.stderr or ""
+        j_start = stderr.rfind("{")
+        j_end = stderr.rfind("}")
+        if j_start != -1 and j_end > j_start:
+            stats = json.loads(stderr[j_start:j_end + 1])
+            vals = {}
+            for k in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+                v = float(stats.get(k, "nan"))
+                if not np.isfinite(v) or v <= -70.0 and k == "input_i":
+                    return None
+                vals[k] = v
+            return vals
+    except Exception:
+        pass
+    return None
+
+
 def mux_master_audio_wav(
     video_only_path,
     master_wav_path,
@@ -1700,7 +1834,7 @@ def mux_master_audio_wav(
     voice_enhance=False,
 ):
     """Muxes a pre-mixed stereo master WAV track into `video_only_path` producing a universal
-    MP4 (H.264 yuv420p + 48kHz AAC stereo + faststart + optional DJI Mic 2 voice polish & -14 LUFS loudness normalization)."""
+    MP4 (H.264 yuv420p + 48kHz AAC stereo + faststart + two-pass linear -14 LUFS loudness normalization)."""
     if not master_wav_path or not os.path.exists(master_wav_path):
         if video_only_path != final_output_path:
             os.replace(video_only_path, final_output_path)
@@ -1722,7 +1856,19 @@ def mux_master_audio_wav(
     if ve_chain:
         af_parts.append(ve_chain)
     if loudnorm and total_duration_sec >= 1.0:
-        af_parts.append("loudnorm=I=-14:TP=-1.5:LRA=11")
+        ln_stats = _measure_loudnorm_pass1(ffmpeg_exe, master_wav_path, total_duration_sec, pre_af_chain=ve_chain)
+        if ln_stats:
+            af_parts.append(
+                f"loudnorm=I=-14:TP=-1.5:LRA=11"
+                f":measured_I={ln_stats['input_i']:.2f}"
+                f":measured_LRA={ln_stats['input_lra']:.2f}"
+                f":measured_TP={ln_stats['input_tp']:.2f}"
+                f":measured_thresh={ln_stats['input_thresh']:.2f}"
+                f":offset={ln_stats['target_offset']:.2f}"
+                f":linear=true"
+            )
+        else:
+            af_parts.append("loudnorm=I=-14:TP=-1.5:LRA=11")
     if af_parts:
         cmd += ["-af", ",".join(af_parts)]
     cmd += [
@@ -1783,78 +1929,93 @@ def export_instagram_cover(video_path, cover_out_path, cover_time_sec=None, cove
     return cover_out_path
 
 
-def run_validation(video_path, timeline_cfg=None, output_json_path=None):
+def run_validation(video_path, timeline_cfg=None, output_json_path=None, inline_qc=None):
     """Inspects a rendered video, extracts an annotated visual contact sheet of keyframes and transitions,
-    and performs automated quality checks (black frames, exposure jumps, sharpness, resolution/FPS)."""
+    and performs automated quality checks (black frames, exposure jumps, sharpness, resolution/FPS).
+    When `inline_qc` is supplied from FFmpegFramePipe, skips the redundant post-render video decode pass."""
     if not os.path.exists(video_path):
         raise FileNotFoundError(f"Rendered video not found: {video_path}")
 
     meta = inspect_media(video_path, detect_focus=False)
-    cap = cv2.VideoCapture(video_path)
-    fps = meta.get("fps", 30.0) or 30.0
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-
-    luma_means = []
-    sharpness_vals = []
-    black_frames = []
-    overexposed_frames = []
-    abrupt_jumps = []
-
-    step = 1 if total_frames <= 1800 else max(1, total_frames // 900)
-    prev_luma = None
-
-    num_thumbs = min(12, max(total_frames, 1))
-    sample_indices = np.linspace(0, max(total_frames - 1, 0), num_thumbs, dtype=int).tolist()
-    sample_set = set(sample_indices)
-    sampled_thumbs = {}
-
     w_vid = meta.get("width", 1080)
     h_vid = meta.get("height", 1920)
-    is_vert = h_vid >= w_vid
-    thumb_w = 270 if is_vert else 400
-    thumb_h = int(round(thumb_w * (h_vid / max(w_vid, 1))))
+    if inline_qc and inline_qc.get("thumbs") and inline_qc.get("total_frames", 0) > 0:
+        fps = float(inline_qc.get("fps") or meta.get("fps") or 30.0)
+        total_frames = int(inline_qc["total_frames"])
+        luma_means = list(inline_qc["luma_means"])
+        sharpness_vals = list(inline_qc["sharpness_vals"])
+        black_frames = list(inline_qc["black_frames"])
+        overexposed_frames = list(inline_qc["overexposed_frames"])
+        abrupt_jumps = list(inline_qc["abrupt_jumps"])
+        thumb_w = int(inline_qc["thumb_w"])
+        thumb_h = int(inline_qc["thumb_h"])
+        thumbs = list(inline_qc["thumbs"])
+    else:
+        cap = cv2.VideoCapture(video_path)
+        fps = meta.get("fps", 30.0) or 30.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-    idx = 0
-    while True:
-        need_metrics = (idx % step == 0)
-        need_thumb = (idx in sample_set)
-        if not need_metrics and not need_thumb:
-            if not cap.grab():
+        luma_means = []
+        sharpness_vals = []
+        black_frames = []
+        overexposed_frames = []
+        abrupt_jumps = []
+
+        step = 1 if total_frames <= 1800 else max(1, total_frames // 900)
+        prev_luma = None
+
+        num_thumbs = min(12, max(total_frames, 1))
+        sample_indices = np.linspace(0, max(total_frames - 1, 0), num_thumbs, dtype=int).tolist()
+        sample_set = set(sample_indices)
+        sampled_thumbs = {}
+
+        w_vid = meta.get("width", 1080)
+        h_vid = meta.get("height", 1920)
+        is_vert = h_vid >= w_vid
+        thumb_w = 270 if is_vert else 400
+        thumb_h = int(round(thumb_w * (h_vid / max(w_vid, 1))))
+
+        idx = 0
+        while True:
+            need_metrics = (idx % step == 0)
+            need_thumb = (idx in sample_set)
+            if not need_metrics and not need_thumb:
+                if not cap.grab():
+                    break
+                idx += 1
+                continue
+            ok, frame = cap.read()
+            if not ok or frame is None:
                 break
+            if need_metrics:
+                small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                mean_l = float(np.mean(gray))
+                lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                t_sec = round(idx / float(fps), 3)
+
+                luma_means.append(mean_l)
+                sharpness_vals.append(lap_var)
+
+                if mean_l < 4.0:
+                    black_frames.append({"frame": idx, "time_sec": t_sec, "luma": round(mean_l, 2)})
+                if mean_l > 250.0:
+                    overexposed_frames.append({"frame": idx, "time_sec": t_sec, "luma": round(mean_l, 2)})
+                if prev_luma is not None and abs(mean_l - prev_luma) > 65.0:
+                    abrupt_jumps.append({"frame": idx, "time_sec": t_sec, "delta_luma": round(abs(mean_l - prev_luma), 2)})
+                prev_luma = mean_l
+            if need_thumb:
+                th = cv2.resize(frame, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
+                t_sec = idx / float(fps)
+                cv2.rectangle(th, (0, 0), (thumb_w, 34), (18, 18, 18), -1)
+                label = f"F:{idx} | {t_sec:.2f}s"
+                cv2.putText(th, label, (8, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 255, 160), 1, cv2.LINE_AA)
+                cv2.rectangle(th, (0, 0), (thumb_w - 1, thumb_h - 1), (70, 70, 70), 1)
+                sampled_thumbs[idx] = th
             idx += 1
-            continue
-        ok, frame = cap.read()
-        if not ok or frame is None:
-            break
-        if need_metrics:
-            small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            mean_l = float(np.mean(gray))
-            lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
-            t_sec = round(idx / float(fps), 3)
 
-            luma_means.append(mean_l)
-            sharpness_vals.append(lap_var)
-
-            if mean_l < 4.0:
-                black_frames.append({"frame": idx, "time_sec": t_sec, "luma": round(mean_l, 2)})
-            if mean_l > 250.0:
-                overexposed_frames.append({"frame": idx, "time_sec": t_sec, "luma": round(mean_l, 2)})
-            if prev_luma is not None and abs(mean_l - prev_luma) > 65.0:
-                abrupt_jumps.append({"frame": idx, "time_sec": t_sec, "delta_luma": round(abs(mean_l - prev_luma), 2)})
-            prev_luma = mean_l
-        if need_thumb:
-            th = cv2.resize(frame, (thumb_w, thumb_h), interpolation=cv2.INTER_AREA)
-            t_sec = idx / float(fps)
-            cv2.rectangle(th, (0, 0), (thumb_w, 34), (18, 18, 18), -1)
-            label = f"F:{idx} | {t_sec:.2f}s"
-            cv2.putText(th, label, (8, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (80, 255, 160), 1, cv2.LINE_AA)
-            cv2.rectangle(th, (0, 0), (thumb_w - 1, thumb_h - 1), (70, 70, 70), 1)
-            sampled_thumbs[idx] = th
-        idx += 1
-
-    cap.release()
-    thumbs = [sampled_thumbs[f_idx] for f_idx in sample_indices if f_idx in sampled_thumbs]
+        cap.release()
+        thumbs = [sampled_thumbs[f_idx] for f_idx in sample_indices if f_idx in sampled_thumbs]
 
     cols = 4
     rows = max(1, int(np.ceil(len(thumbs) / float(cols))))
@@ -2434,6 +2595,9 @@ def cmd_render(args):
             maxrate=maxrate,
             bufsize=bufsize,
             level=h264_level,
+            x264_params=q_prof.get("x264_params"),
+            expected_frames=slice_expected_frames,
+            collect_qc=True,
         )
         last_pct_emitted = -1
         abs_frame_idx = 0
@@ -2711,7 +2875,14 @@ def cmd_render(args):
         val_json_path = os.path.join(QC_SCRATCH_DIR, f"{out_stem}_validation.json")
     else:
         val_json_path = os.path.splitext(args.output)[0] + "_validation.json"
-    validation_report = run_validation(args.output, timeline_cfg=tl, output_json_path=val_json_path)
+    validation_report = run_validation(
+        args.output,
+        timeline_cfg=tl,
+        output_json_path=val_json_path,
+        inline_qc=pipe.get_qc_summary(),
+    )
+    from transitions_and_fx import unload_subject_relight_cache
+    unload_subject_relight_cache()
     prune_norm_cache()
     _emit_progress("done", 100, "Render complete!")
 
@@ -2754,7 +2925,7 @@ def cmd_render(args):
             if pipe.encoder in ("h264_amf", "h264_videotoolbox")
             else pipe.encoder
         ),
-            "frame_compositor": "OpenCV SIMD cv2.blendLinear + OpenCL UMat",
+            "frame_compositor": f"OpenCV SIMD + ONNX ({','.join(get_onnx_providers())})",
         },
         "transitions_rendered": transition_log,
         "validation": validation_report,
@@ -3380,6 +3551,151 @@ def cmd_match_look(args):
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
+def cmd_export_otio(args):
+    """Exports a studio timeline JSON to a valid OpenTimelineIO (.otio) file for DaVinci Resolve / Premiere Pro."""
+    if not os.path.exists(args.timeline):
+        raise FileNotFoundError(f"Timeline JSON not found: {args.timeline}")
+    with open(args.timeline, "r", encoding="utf-8") as f:
+        raw_tl = json.load(f)
+    tl = resolve_timeline_presets_and_questions(raw_tl)
+    fps = float(tl.get("fps", 25) or 25)
+    stem = os.path.splitext(os.path.basename(args.timeline))[0]
+    out_path = args.output or os.path.join(QC_SCRATCH_DIR, f"{stem}.otio")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+
+    def _rt(sec):
+        return {"OTIO_SCHEMA": "RationalTime.1", "rate": fps, "value": round(float(sec) * fps, 4)}
+
+    def _tr(start_sec, dur_sec):
+        return {"OTIO_SCHEMA": "TimeRange.1", "start_time": _rt(start_sec), "duration": _rt(dur_sec)}
+
+    def _path_to_uri(p):
+        if not p:
+            return ""
+        from pathlib import Path
+        return Path(os.path.abspath(p)).as_uri()
+
+    v_children = []
+    for idx, c in enumerate(tl.get("clips") or []):
+        src = str(c.get("path") or "")
+        start_s = float(c.get("start_sec", 0.0) or 0.0)
+        dur_s = c.get("duration_sec")
+        if dur_s is None and src and os.path.exists(src):
+            dur_s = max(0.04, float(inspect_media(src, detect_focus=False).get("duration_sec") or 1.0) - start_s)
+        dur_s = float(dur_s or 1.0)
+        spd = float(c.get("speed", 1.0) or 1.0)
+        effects = []
+        if abs(spd - 1.0) > 1e-3:
+            effects.append({"OTIO_SCHEMA": "LinearTimeWarp.1", "name": "Speed", "effect_name": "LinearTimeWarp", "time_scalar": spd})
+        v_children.append({
+            "OTIO_SCHEMA": "Clip.2",
+            "name": os.path.basename(src) or f"Clip_{idx + 1}",
+            "media_reference": {
+                "OTIO_SCHEMA": "ExternalReference.1",
+                "target_url": _path_to_uri(src),
+            },
+            "source_range": _tr(start_s, dur_s),
+            "effects": effects,
+            "metadata": {
+                "local_ai_video_studio": {
+                    "crop_scale": c.get("crop_scale", 1.0),
+                    "focus_xy": c.get("focus_xy", "auto"),
+                }
+            },
+        })
+
+    markers = []
+    for sub in (tl.get("subtitles") or []):
+        t0 = float(sub.get("start_sec", 0.0) or 0.0)
+        t1 = float(sub.get("end_sec", t0 + 0.5) or (t0 + 0.5))
+        markers.append({
+            "OTIO_SCHEMA": "Marker.2",
+            "name": str(sub.get("text") or "")[:80],
+            "color": "CYAN",
+            "marked_range": _tr(t0, max(0.04, t1 - t0)),
+        })
+
+    tracks = [
+        {
+            "OTIO_SCHEMA": "Track.1",
+            "name": "V1_Main",
+            "kind": "Video",
+            "children": v_children,
+            "markers": markers,
+        }
+    ]
+    broll_items = list(tl.get("b_roll") or []) + list(tl.get("video_overlays") or [])
+    if broll_items:
+        # Pack B-roll onto non-overlapping V2_BRoll / V3_BRoll... tracks to preserve exact timeline timing
+        b_tracks = []
+        for b_idx, br in enumerate(sorted(broll_items, key=lambda x: float(x.get("start_sec", 0.0) or 0.0))):
+            bs = float(br.get("start_sec", 0.0) or 0.0)
+            be = float(br.get("end_sec", bs + 1.0) or (bs + 1.0))
+            b_dur = max(0.04, be - bs)
+            b_spd = float(br.get("speed", 1.0) or 1.0)
+            b_effects = []
+            if abs(b_spd - 1.0) > 1e-3:
+                b_effects.append({"OTIO_SCHEMA": "LinearTimeWarp.1", "name": "Speed", "effect_name": "LinearTimeWarp", "time_scalar": b_spd})
+            placed = False
+            for tr_state in b_tracks:
+                if bs >= tr_state["cursor"] - 1e-3:
+                    if bs > tr_state["cursor"] + 0.01:
+                        tr_state["children"].append({"OTIO_SCHEMA": "Gap.1", "source_range": _tr(0.0, bs - tr_state["cursor"])})
+                    b_src = str(br.get("path") or "")
+                    tr_state["children"].append({
+                        "OTIO_SCHEMA": "Clip.2",
+                        "name": os.path.basename(b_src) or f"BRoll_{b_idx + 1}",
+                        "media_reference": {"OTIO_SCHEMA": "ExternalReference.1", "target_url": _path_to_uri(b_src)},
+                        "source_range": _tr(float(br.get("source_start_sec", 0.0) or 0.0), b_dur * max(b_spd, 0.1)),
+                        "effects": b_effects,
+                    })
+                    tr_state["cursor"] = be
+                    placed = True
+                    break
+            if not placed:
+                children = []
+                if bs > 0.01:
+                    children.append({"OTIO_SCHEMA": "Gap.1", "source_range": _tr(0.0, bs)})
+                b_src = str(br.get("path") or "")
+                children.append({
+                    "OTIO_SCHEMA": "Clip.2",
+                    "name": os.path.basename(b_src) or f"BRoll_{b_idx + 1}",
+                    "media_reference": {"OTIO_SCHEMA": "ExternalReference.1", "target_url": _path_to_uri(b_src)},
+                    "source_range": _tr(float(br.get("source_start_sec", 0.0) or 0.0), b_dur * max(b_spd, 0.1)),
+                    "effects": b_effects,
+                })
+                b_tracks.append({"cursor": be, "children": children})
+        for t_i, tr_state in enumerate(b_tracks):
+            tracks.append({"OTIO_SCHEMA": "Track.1", "name": f"V{t_i + 2}_BRoll", "kind": "Video", "children": tr_state["children"]})
+
+    otio_doc = {
+        "OTIO_SCHEMA": "Timeline.1",
+        "name": stem,
+        "global_start_time": _rt(0.0),
+        "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "name": "tracks",
+            "children": tracks,
+        },
+        "metadata": {
+            "local_ai_video_studio": {
+                "preset": tl.get("_resolved_preset") or tl.get("preset"),
+                "resolution": tl.get("resolution", "9:16"),
+                "fps": fps,
+            }
+        },
+    }
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(otio_doc, f, indent=2, ensure_ascii=False)
+    print(json.dumps({
+        "status": "ok",
+        "output_otio": os.path.abspath(out_path),
+        "clips": len(v_children),
+        "b_roll": len(broll_items),
+        "markers": len(markers),
+    }, indent=2))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="video_studio_cli",
@@ -3620,7 +3936,7 @@ def build_parser():
     p_ren = sub.add_parser("render", help="Render a full timeline JSON project (or fast slice via --around) with auto-validation")
     p_ren.add_argument("--timeline", "-t", required=True, help="Path to timeline JSON file")
     p_ren.add_argument("--output", "-o", default=None, help=f"Output .mp4 path (defaults to {DEFAULT_EXPORT_DIR}/<timeline_name>.mp4)")
-    p_ren.add_argument("--preview", action="store_true", help="Fast proxy preview render (50% resolution, max 30fps)")
+    p_ren.add_argument("--preview", action="store_true", help="Fast proxy preview render (50%% resolution, max 30fps)")
     p_ren.add_argument("--cover", action="store_true", help="Also export an Instagram cover thumbnail (_cover.jpg)")
     p_ren.add_argument("--around", type=float, default=None, help="Fast slice render centered at timestamp in seconds (e.g. --around 8.0)")
     p_ren.add_argument("--window", type=float, default=2.5, help="Total slice window duration in seconds when --around is set (default 2.5)")
@@ -3737,6 +4053,12 @@ def build_parser():
     p_ml.add_argument("--compare-jpg", default=None, help="Output 3-panel RAW|MATCHED|REFERENCE comparison JPEG")
     p_ml.add_argument("--title", default=None, help="LUT title")
     p_ml.set_defaults(func=cmd_match_look)
+
+    # export-otio
+    p_otio = sub.add_parser("export-otio", help="Export a timeline JSON to OpenTimelineIO (.otio) for DaVinci Resolve / Premiere Pro")
+    p_otio.add_argument("--timeline", "-t", required=True, help="Path to timeline JSON file")
+    p_otio.add_argument("--output", "-o", default=None, help="Output .otio path (defaults to exports/<stem>.otio)")
+    p_otio.set_defaults(func=cmd_export_otio)
 
     # clean-cache
     p_cc = sub.add_parser("clean-cache", help="Prune old or excess normalized video cache files in models/norm_clips")
